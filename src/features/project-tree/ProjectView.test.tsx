@@ -1,3 +1,4 @@
+import { Menu as NativeMenu, type MenuItemOptions } from "@tauri-apps/api/menu";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { emitLocalIdeEvent } from "@/platform/ipc";
@@ -35,9 +36,18 @@ import { useProject } from "@/platform/project";
 import { useRemote } from "@/platform/remote";
 import { useBuildPresentation } from "@/platform/projectPresentation";
 import { iconResolver } from "@/features/plugins/iconThemeResolver";
-import { FILES_DRAG, registerDropTarget, setFileIconTheme, type MenuItem } from "@/ui";
+import {
+  ContextMenuHost,
+  FILES_DRAG,
+  hideContextMenu,
+  registerDropTarget,
+  setFileIconTheme,
+  type MenuItem,
+} from "@/ui";
 import { loadOutline } from "./store";
 import { setTreeStickyScroll } from "@/ui/treeStickyScroll";
+
+vi.mock("@tauri-apps/api/menu", () => ({ Menu: { new: vi.fn() } }));
 
 const ipc = vi.hoisted(() => ({
   docOpen: vi.fn(),
@@ -122,7 +132,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  act(() => closePopup());
+  act(() => {
+    closePopup();
+    hideContextMenu();
+  });
+  vi.mocked(NativeMenu.new).mockReset();
   clearLineTokens();
   dispose();
   useProject.setState({ settings: initialSettings });
@@ -133,10 +147,12 @@ afterEach(() => {
   useKeymap.setState(initialKeymap);
 });
 
-function setup() {
+function setup(nativePreview = false) {
   const rendered = render(
     <>
       <ProjectView />
+      {nativePreview && <div data-native-preview="" />}
+      <ContextMenuHost />
       <MessagesHost />
       <FileRefactorDialogHost />
       <LspPopups />
@@ -155,6 +171,40 @@ function setup() {
 }
 
 describe("ProjectView", () => {
+  it.each([true, false])("opens the project file menu with a native preview present: %s", async (nativePreview) => {
+    let dismiss!: () => void;
+    const popup = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          dismiss = resolve;
+        }),
+    );
+    const close = vi.fn(async () => {});
+    vi.mocked(NativeMenu.new).mockResolvedValue({ popup, close } as unknown as NativeMenu);
+    const { row } = setup(nativePreview);
+    await waitFor(() => expect(row("README.md")).toBeDefined());
+    fireEvent.contextMenu(row("README.md"), { button: 2, clientX: 40, clientY: 120 });
+    if (nativePreview) {
+      await waitFor(() => expect(popup).toHaveBeenCalledOnce());
+      expect(getContext().popupOpen).toBeFalsy();
+      expect(screen.queryByRole("menu", { name: "Context menu" })).toBeNull();
+      const items = vi.mocked(NativeMenu.new).mock.calls[0]![0]!.items as MenuItemOptions[];
+      await act(async () => {
+        items.find((item) => item.text === "Jump to Source")!.action?.("jumpToSource");
+        dismiss();
+      });
+      expect(close).toHaveBeenCalledOnce();
+    } else {
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Jump to Source/ }));
+      expect(NativeMenu.new).not.toHaveBeenCalled();
+    }
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(`${ROOT}/README.md`, {
+      preview: undefined,
+      focus: true,
+      external: undefined,
+    });
+  });
+
   it("uses the native pane menu, icons and file opening for a plugin's Go groups", async () => {
     const path = `${ROOT}/src/mod_A_1.go`;
     fs = new MemoryFs({ [path]: "package demo", [`${ROOT}/src/mod_A_2.go`]: "package demo" }, ROOT);

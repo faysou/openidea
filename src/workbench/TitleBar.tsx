@@ -264,13 +264,10 @@ function GearButton({ customize }: { customize: MenuItem[] }) {
   useContributedThemes((s) => s.themes);
   // One preview per opening: a theme shown from it goes away with the menu unless chosen.
   const preview = useMemo(() => (open ? themePreview() : undefined), [open]);
-  const items = gearMenuItems(
-    currentThemeChoice(),
-    typeof settings?.keymap === "string" ? settings.keymap : preset,
-    customs && typeof customs === "object" ? Object.keys(customs) : [],
-    customize,
-    preview,
-  );
+  const theme = currentThemeChoice();
+  const keymap = typeof settings?.keymap === "string" ? settings.keymap : preset;
+  const customKeymaps = customs && typeof customs === "object" ? Object.keys(customs) : [];
+  const items = gearMenuItems(theme, keymap, customKeymaps, customize, preview);
   const close = () => {
     setOpen(false);
     // A chosen theme runs right after the menu closes: let it choose first.
@@ -288,7 +285,14 @@ function GearButton({ customize }: { customize: MenuItem[] }) {
         aria-expanded={open}
         onClick={() => (open ? close() : setOpen(true))}
       />
-      <Menu open={open} onClose={close} anchor={ref} items={items} aria-label="IDE and Project Settings" />
+      <Menu
+        open={open}
+        onClose={close}
+        anchor={ref}
+        items={items}
+        nativeItems={gearMenuItems(theme, keymap, customKeymaps, customize)}
+        aria-label="IDE and Project Settings"
+      />
     </>
   );
 }

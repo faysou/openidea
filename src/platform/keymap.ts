@@ -948,6 +948,15 @@ export const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set([
   "window.previousTab",
 ]);
 
+export function forwardedModifierAction(binding: string): string | undefined {
+  if (!parseDoubleModifier(binding) || keyboardDispatchSuspended()) return;
+  return effectiveBindings().findLast(([key, id]) => {
+    if (key !== binding || !FORWARDABLE_ACTIONS.has(id)) return false;
+    const action = actionForShortcut(id, binding);
+    return !!action && isActionKeyEnabled(action);
+  })?.[1];
+}
+
 const restrictedKeys = new WeakSet<Event>();
 /** Keydowns whose target hands the keymap only some actions (a terminal: IDEA's allowed actions). */
 const keyActionLimits = new WeakMap<Event, (id: string) => boolean>();

@@ -304,6 +304,33 @@ describe("Popup", () => {
 });
 
 describe("Menu", () => {
+  it("keeps rich menu interactions when a native Markdown preview is visible", () => {
+    const run = vi.fn();
+    const onActive = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <>
+        <div data-native-preview="" />
+        <Menu
+          open
+          onClose={onClose}
+          anchor={{ x: 0, y: 0 }}
+          items={[
+            { label: "First", run: () => {} },
+            { label: "Toggle", onActive, keepOpen: true, run },
+          ]}
+        />
+      </>,
+    );
+    const toggle = screen.getByRole("menuitem", { name: "Toggle" });
+    fireEvent.pointerEnter(toggle);
+    expect(onActive).toHaveBeenCalledOnce();
+    fireEvent.click(toggle);
+    expect(run).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(toggle).toBeInTheDocument();
+  });
+
   it("navigates with arrows, skips disabled items, runs actions and closes", async () => {
     const run = vi.fn();
     const actionRun = vi.fn();

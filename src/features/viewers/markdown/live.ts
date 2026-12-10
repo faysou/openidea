@@ -9,6 +9,7 @@ import { SearchCursor, getSearchQuery } from "@codemirror/search";
 import { create } from "zustand";
 import { onEditorEvent, registerEditorContribution, useEditorRegistry } from "@/editor/api";
 import { MAX_COUNT, findExcluded, findOpen, findScope } from "@/editor/core/cm/find";
+import { openFilePaths, useTabs } from "@/editor/core/controller";
 import { isNavigation } from "@/editor/core/model/navHistory";
 import { fontZoom, resetConfiguredEditorsFontZoom, stepConfiguredEditorsFontZoom } from "@/editor/core/cm/prefs";
 import { editorPrefs } from "@/platform/editorSettings";
@@ -30,6 +31,7 @@ export interface LiveMarkdownFind {
 export interface LiveMarkdown {
   text: Text;
   edit?: MarkdownEdit | null;
+  editedAt?: number;
   /** 0-based source line at the top of the editor, including progress through the line. */
   topLine: number;
   /** Whether the scrolling editor has reached its bottom. */
@@ -40,6 +42,7 @@ export interface LiveMarkdown {
   fontZoom: number;
   /** The preview div's own scrollTop, kept so Preview Only survives a remount. */
   previewTop: number;
+  previewAnchor?: { line: number; offset: number } | null;
   /** 0-based caret line, set when the caret moves without an edit (navigation). */
   caretLine: number;
   /** Bumped with `caretLine`, so going to the same place again still scrolls. */
@@ -113,8 +116,8 @@ export function stepMarkdownPreviewFontZoom(path: string, previewRoot: HTMLEleme
 }
 
 /** Records the preview's own scroll offset, published by the preview's scroll listener. */
-export function publishPreviewTop(path: string, top: number) {
-  publish(path, { previewTop: top });
+export function publishPreviewTop(path: string, top: number, anchor?: LiveMarkdown["previewAnchor"]) {
+  publish(path, { previewTop: top, previewAnchor: anchor });
 }
 
 /** Records single-line text selected in the preview so a split editor highlights its occurrences. */
@@ -441,6 +444,7 @@ export function markdownLivePlugin(path: string) {
         };
         clearTimeout(this.timer);
         this.timer = setTimeout(() => this.publishText(), TEXT_DELAY);
+        publish(path, { editedAt: Date.now() });
       }
 
       private publishText() {
@@ -476,7 +480,19 @@ export function registerMarkdownLiveSource(): () => void {
         ? [markdownLivePlugin(ctx.path)]
         : [],
   });
+  const restorePosition = () => useProject.getState().settings?.languages?.markdown?.restoreReadingPosition !== false;
+  const resetPosition = (path: string) => {
+    if (useLiveMarkdown.getState()[path]) publishPreviewTop(path, 0);
+  };
+  const unsubscribeTabs = useTabs.subscribe((next, previous) => {
+    if (restorePosition()) return;
+    const opened = new Set(openFilePaths(previous));
+    for (const path of openFilePaths(next)) {
+      if (!opened.has(path)) resetPosition(path);
+    }
+  });
   const unsubscribe = onEditorEvent((event) => {
+    if (event.type === "docOpened" && !restorePosition()) resetPosition(event.path);
     if (event.type !== "docClosed") return;
     const { path } = event;
     useLiveMarkdown.setState((state) => {
@@ -490,6 +506,7 @@ export function registerMarkdownLiveSource(): () => void {
     }, true);
   });
   return () => {
+    unsubscribeTabs();
     unsubscribe();
     unregister();
   };

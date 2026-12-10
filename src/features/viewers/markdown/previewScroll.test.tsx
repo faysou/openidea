@@ -20,7 +20,7 @@ vi.mock("@/editor/core/controller", async (importOriginal) => ({
 }));
 
 const { registerMarkdownLiveSource, useLiveMarkdown } = await import("./live");
-const { MarkdownEditor } = await import("./MarkdownEditor");
+const { MarkdownEditor, MarkdownPreview } = await import("./MarkdownEditor");
 const { useMarkdownModes } = await import("./modes");
 
 const mdCtx: EditorDocContext = { doc: 1, path: "/p/README.md", language: "markdown", uiMode: null, readOnly: false };
@@ -80,6 +80,100 @@ describe("preview-only scroll position", () => {
     );
     expect(screen.getByRole("document", { name: "Markdown preview" }).scrollTop).toBe(300);
     second.unmount();
+  });
+
+  it.each([0, 300])("preserves scroll offset %i through the first native presentation", async (saved) => {
+    open(mdCtx);
+    activate(views[0]!);
+    act(() => useLiveMarkdown.setState((s) => ({ [mdCtx.path]: { ...s[mdCtx.path]!, previewTop: saved } })));
+    const props = { path: mdCtx.path, tabId: "isolated", sync: false };
+    const { rerender } = render(<MarkdownPreview {...props} awaitingPresentation />);
+    const preview = screen.getByRole("document", { name: "Markdown preview" });
+
+    expect(preview.scrollTop).toBe(saved);
+    await act(async () => {
+      preview.scrollTop = 900;
+      preview.dispatchEvent(new Event("scroll"));
+    });
+    expect(useLiveMarkdown.getState()[mdCtx.path]?.previewTop).toBe(saved);
+
+    rerender(<MarkdownPreview {...props} awaitingPresentation={false} />);
+    expect(preview.scrollTop).toBe(saved);
+    await act(async () => {
+      preview.scrollTop = 600;
+      preview.dispatchEvent(new Event("scroll"));
+    });
+    expect(useLiveMarkdown.getState()[mdCtx.path]?.previewTop).toBe(600);
+  });
+
+  it("keeps a fresh native preview at the top during the first visible layout", async () => {
+    open(mdCtx);
+    activate(views[0]!);
+    const props = { path: mdCtx.path, tabId: "isolated", sync: false, onSettled: vi.fn() };
+    const { rerender } = render(<MarkdownPreview {...props} awaitingPresentation />);
+    const preview = screen.getByRole("document", { name: "Markdown preview" });
+    rerender(<MarkdownPreview {...props} awaitingPresentation={false} />);
+
+    // WebKit can scroll the newly presented view while its graphics settle.
+    await act(async () => {
+      preview.scrollTop = 8000;
+      preview.dispatchEvent(new Event("scroll"));
+    });
+    expect(preview.scrollTop).toBe(0);
+    expect(useLiveMarkdown.getState()[mdCtx.path]?.previewTop).toBe(0);
+
+    await act(async () => {
+      preview.dispatchEvent(new Event("wheel", { bubbles: true }));
+      preview.scrollTop = 600;
+      preview.dispatchEvent(new Event("scroll"));
+    });
+    expect(preview.scrollTop).toBe(600);
+    expect(useLiveMarkdown.getState()[mdCtx.path]?.previewTop).toBe(600);
+  });
+
+  it("reports a ready native preview without waiting for an offscreen animation frame", async () => {
+    const view = open(mdCtx);
+    activate(view);
+    const onSettled = vi.fn();
+    const frames = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    try {
+      render(
+        <MarkdownPreview path={mdCtx.path} tabId="isolated" sync={false} awaitingPresentation onSettled={onSettled} />,
+      );
+      await act(async () => {});
+      expect(onSettled).toHaveBeenCalledWith(
+        view.state.doc,
+        screen.getByRole("document", { name: "Markdown preview" }),
+      );
+    } finally {
+      frames.mockRestore();
+    }
+  });
+
+  it("restores the saved source block after the native preview's layout changes", async () => {
+    const view = open(mdCtx);
+    activate(view);
+    act(() =>
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "# Title\n\nParagraph\n\n## Target" } }),
+    );
+    const anchor = { line: 4, offset: -20 };
+    act(() =>
+      useLiveMarkdown.setState((s) => ({
+        [mdCtx.path]: { ...s[mdCtx.path]!, previewTop: 280, previewAnchor: anchor },
+      })),
+    );
+    const props = { path: mdCtx.path, tabId: "isolated", sync: false, onSettled: vi.fn() };
+    const { rerender } = render(<MarkdownPreview {...props} awaitingPresentation />);
+    const preview = screen.getByRole("document", { name: "Markdown preview" });
+    await vi.waitFor(() => expect(preview.querySelector("[data-line='4']")).not.toBeNull());
+    const block = preview.querySelector("[data-line='4']")!;
+    Object.defineProperty(block, "offsetTop", { value: 800 });
+    rerender(<MarkdownPreview {...props} awaitingPresentation={false} />);
+    expect(preview.scrollTop).toBe(780);
+    await act(async () => {
+      preview.dispatchEvent(new Event("scroll"));
+    });
+    expect(useLiveMarkdown.getState()[mdCtx.path]?.previewAnchor).toEqual(anchor);
   });
 
   it("handles a long preview gesture from its first pixel and leaves nested scrolling native while it can move", () => {

@@ -13,6 +13,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import type { MenuOptions } from "@tauri-apps/api/menu";
 import clsx from "clsx";
 import { create } from "zustand";
 import { useFormFactor } from "@/platform/formFactor";
@@ -159,6 +160,90 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
     if (n) r.key = `${r.key}#${n}`;
   }
   return out;
+}
+
+function nativeItems(items: MenuItem[]): NonNullable<MenuOptions["items"]> | null {
+  const result: NonNullable<MenuOptions["items"]> = [];
+  for (const item of resolveMenuItems(items)) {
+    if (item.kind === "separator") {
+      result.push({ item: "Separator" });
+      continue;
+    }
+    // These interactions require the HTML menu's own rows and focus handling.
+    if (item.onActive || item.runWithModifier || item.keepOpen || item.performOnSelect || item.hint || item.danger)
+      return null;
+    const text = item.label.replaceAll("&", "&&");
+    if (item.kind !== "item") {
+      result.push({ text, enabled: false });
+      continue;
+    }
+    const enabled = !item.disabled;
+    if (item.submenu) {
+      const children = nativeItems(item.submenu);
+      if (!children) return null;
+      result.push({ text, enabled, items: children });
+    } else {
+      result.push({ text, enabled, checked: item.checked, action: item.run && (() => item.run?.()) });
+    }
+  }
+  return result;
+}
+
+function nativeMenuRequest(
+  at: { x: number; y: number },
+  items: MenuItem[],
+  document: Document,
+  owner?: Element | null,
+) {
+  // Native child windows sit above the workbench's HTML popups.
+  if (!document.querySelector("[data-native-preview]") || getContext().popupLayerOpen) return;
+  const resolved = nativeItems(items);
+  if (!resolved?.length) return;
+  return (current: () => boolean) => showNativeMenu(at, resolved, current, owner);
+}
+
+async function showNativeMenu(
+  at: { x: number; y: number },
+  items: NonNullable<MenuOptions["items"]>,
+  current: () => boolean,
+  owner?: Element | null,
+): Promise<boolean> {
+  try {
+    const [{ Menu }, { LogicalPosition }] = await Promise.all([
+      import("@tauri-apps/api/menu"),
+      import("@tauri-apps/api/dpi"),
+    ]);
+    if (!current()) return false;
+    const menu = await Menu.new({ items });
+    try {
+      if (!current()) return false;
+      owner?.setAttribute("data-context-menu-open", "");
+      try {
+        await menu.popup(new LogicalPosition(at.x, at.y));
+      } finally {
+        owner?.removeAttribute("data-context-menu-open");
+      }
+    } finally {
+      await menu.close().catch(() => {});
+    }
+    return true;
+  } catch (error) {
+    console.warn("Could not open native menu", error);
+    return false;
+  }
+}
+
+function nativeMenuAtAnchor(anchor: PopupAnchor, items: MenuItem[], document: Document, placement: Placement) {
+  if (!anchor || anchor === "center") return;
+  const reference = "current" in anchor ? anchor.current : anchor;
+  if (!reference) return;
+  if ("getBoundingClientRect" in reference) {
+    const rect = reference.getBoundingClientRect();
+    const x = placement.startsWith("right") ? rect.right : rect.left;
+    const y = placement.startsWith("bottom") ? rect.bottom : rect.top;
+    return nativeMenuRequest({ x, y }, items, document);
+  }
+  return nativeMenuRequest(reference, items, document);
 }
 
 const selectable = (r: Resolved | undefined) => !!r && r.kind === "item" && !r.disabled;
@@ -537,6 +622,8 @@ export interface MenuProps {
   onClose: () => void;
   anchor: PopupAnchor;
   items: MenuItem[];
+  /** Native choices for a menu with optional HTML-only interaction, such as theme hover previews. */
+  nativeItems?: MenuItem[];
   title?: string;
   iconColumn?: boolean;
   placement?: Placement;
@@ -547,11 +634,16 @@ export interface MenuProps {
 }
 
 /** A dropdown menu anchored to an element or point. */
-export function Menu({
+export function Menu(props: MenuProps) {
+  return props.open ? <OpenMenu {...props} /> : null;
+}
+
+function OpenMenu({
   open,
   onClose,
   anchor,
   items,
+  nativeItems: nativeChoices,
   title,
   placement = "bottom-start",
   maxWidthOverAnchor,
@@ -559,10 +651,36 @@ export function Menu({
   numbers,
   ...aria
 }: MenuProps) {
+  const document = useContext(PopupDocument) ?? focusedPopupDocument();
+  const [native] = useState(() => {
+    if (numbers || maxWidthOverAnchor !== undefined) return;
+    const choices = nativeChoices ?? items;
+    return nativeMenuAtAnchor(
+      anchor,
+      title ? [{ kind: "header", label: title }, ...choices] : choices,
+      document,
+      placement,
+    );
+  });
+  const [nativeFailed, setNativeFailed] = useState(false);
+  const closeNative = useEffectEvent(() => onClose());
+  useEffect(() => {
+    if (!native) return;
+    let live = true;
+    void native(() => live).then((shown) => {
+      if (!live) return;
+      if (shown) closeNative();
+      else setNativeFailed(true);
+    });
+    return () => {
+      live = false;
+    };
+  }, [native]);
   const heading = title ? tx(title) : undefined;
   const side = placement.startsWith("right") || placement.startsWith("left");
   const phone = useFormFactor((s) => s.formFactor === "phone");
   const Surface = side && phone ? PickerPopup : Popup;
+  if (native && !nativeFailed) return null;
   return (
     <Surface
       {...(side && phone && { phoneView: "actions" as const, "aria-label": aria["aria-label"] ?? heading })}
@@ -655,19 +773,34 @@ export function showContextMenu(
   const title = options?.title;
   const target = typeof at === "object" && "target" in at ? (at.target as Node | null) : null;
   const doc = options?.owner?.ownerDocument ?? target?.ownerDocument ?? focusedPopupDocument();
-  useContextMenuStore.setState({
-    menu: {
-      ...position,
-      document: doc,
-      items: title ? [{ kind: "header", label: title }, ...items] : items,
-      title,
-      numbers: !!options?.numbers,
-      id: ++menuSeq,
-      selection: textSelection(doc),
-      owner: options?.owner ?? null,
-      press: rightPress,
-    },
-  });
+  const id = ++menuSeq;
+  const selection = textSelection(doc);
+  const press = rightPress;
+  const show = () => {
+    if (id !== menuSeq) return;
+    useContextMenuStore.setState({
+      menu: {
+        ...position,
+        document: doc,
+        items: title ? [{ kind: "header", label: title }, ...items] : items,
+        title,
+        numbers: !!options?.numbers,
+        id,
+        selection,
+        owner: options?.owner ?? null,
+        press,
+      },
+    });
+  };
+  const native =
+    !position.centered && !options?.numbers
+      ? nativeMenuRequest(position, title ? [{ kind: "header", label: title }, ...items] : items, doc, options?.owner)
+      : undefined;
+  if (native) {
+    void native(() => id === menuSeq).then((shown) => {
+      if (!shown) show();
+    });
+  } else show();
 }
 
 /** The page's text selection, unless it is in an editable element (editors keep their own). */

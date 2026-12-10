@@ -1,4 +1,12 @@
+import {
+  Menu as NativeMenu,
+  type CheckMenuItemOptions,
+  type MenuItemOptions,
+  type SubmenuOptions,
+} from "@tauri-apps/api/menu";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/menu", () => ({ Menu: { new: vi.fn() } }));
 
 vi.mock("./WindowControls", () => ({
   WindowControls: ({ side, dialog }: { side: string; dialog?: boolean }) => (
@@ -8,7 +16,7 @@ vi.mock("./WindowControls", () => ({
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { registerActions } from "@/platform/actions";
-import { setContext } from "@/platform/context";
+import { getContext, setContext } from "@/platform/context";
 import { commands, type ProjectInfo, type RemoteTarget, type Settings } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { usePlatform } from "@/platform/platformInfo";
@@ -21,6 +29,7 @@ afterEach(() => {
   disposers.forEach((d) => d());
   disposers = [];
   useThemeOverride.setState({ theme: null });
+  vi.mocked(NativeMenu.new).mockReset();
 });
 
 describe("title bar gear menu", () => {
@@ -81,6 +90,106 @@ describe("title bar gear menu", () => {
     expect(toggled).toEqual(["run.widget"]);
     (items.at(-1) as { run: () => void }).run();
     expect(reset).toBe(1);
+  });
+
+  it("opens the native settings menu over a separate Markdown preview", async () => {
+    const settings = vi.fn();
+    disposers.push(registerActions([{ id: "file.settings", title: "Settings…", category: "File", run: settings }]));
+    let dismiss!: () => void;
+    const popup = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          dismiss = resolve;
+        }),
+    );
+    const close = vi.fn(async () => {});
+    vi.mocked(NativeMenu.new).mockResolvedValue({ popup, close } as unknown as NativeMenu);
+    render(
+      <>
+        <TitleBar />
+        <div data-native-preview="" />
+      </>,
+    );
+    const button = screen.getByRole("button", { name: "IDE and Project Settings" });
+    fireEvent.click(button);
+    await vi.waitFor(() => expect(popup).toHaveBeenCalledOnce());
+    expect(getContext().popupOpen).toBeFalsy();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("menu", { name: "IDE and Project Settings" })).toBeNull();
+    const items = vi.mocked(NativeMenu.new).mock.calls[0]![0]!.items as MenuItemOptions[];
+    const item = items.find((entry) => entry.text === "Settings…")!;
+    await act(async () => {
+      item.action?.("settings");
+      dismiss();
+    });
+    expect(settings).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(button).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("does not show a native menu after its toolbar has closed", async () => {
+    const popup = vi.fn(async () => {});
+    const close = vi.fn(async () => {});
+    let created!: (menu: NativeMenu) => void;
+    vi.mocked(NativeMenu.new).mockReturnValue(
+      new Promise((resolve) => {
+        created = resolve;
+      }),
+    );
+    const { unmount } = render(
+      <>
+        <TitleBar />
+        <div data-native-preview="" />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "IDE and Project Settings" }));
+    await vi.waitFor(() => expect(NativeMenu.new).toHaveBeenCalledOnce());
+    unmount();
+    await act(async () => created({ popup, close } as unknown as NativeMenu));
+    expect(popup).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("selects a theme from the native menu", async () => {
+    useThemeOverride.setState({ theme: "dark" });
+    const popup = vi.fn(async () => {
+      const items = vi.mocked(NativeMenu.new).mock.calls[0]![0]!.items as SubmenuOptions[];
+      const theme = items.find((entry) => entry.text === "Theme")!;
+      const choices = theme.items as CheckMenuItemOptions[];
+      expect(choices.find((entry) => entry.text === "Islands Dark")?.checked).toBe(true);
+      choices.find((entry) => entry.text === "High Contrast")!.action?.("theme");
+    });
+    const close = vi.fn(async () => {});
+    vi.mocked(NativeMenu.new).mockResolvedValue({ popup, close } as unknown as NativeMenu);
+    render(
+      <>
+        <TitleBar />
+        <div data-native-preview="" />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "IDE and Project Settings" }));
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(useThemeOverride.getState().theme).toBe("dark-hc");
+    expect(getContext().popupOpen).toBeFalsy();
+  });
+
+  it("falls back to the HTML settings menu when the native menu fails", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      vi.mocked(NativeMenu.new).mockRejectedValueOnce(new Error("native menu unavailable"));
+      render(
+        <>
+          <TitleBar />
+          <div data-native-preview="" />
+        </>,
+      );
+      const button = screen.getByRole("button", { name: "IDE and Project Settings" });
+      fireEvent.click(button);
+      expect(await screen.findByRole("menu", { name: "IDE and Project Settings" })).toBeInTheDocument();
+      expect(button).toHaveAttribute("aria-expanded", "true");
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("opens a menu instead of Settings directly, and switches the theme", async () => {

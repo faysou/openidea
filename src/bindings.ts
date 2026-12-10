@@ -1666,6 +1666,7 @@ export const commands = {
 	lspVirtualDocument: (uri: string) => typedError<VirtualDocument, IdeError>(__TAURI_INVOKE("lsp_virtual_document", { uri })),
 	lspWorkspaceSymbols: (request: RequestId, query: string) => typedError<WorkspaceSymbol[], IdeError>(__TAURI_INVOKE("lsp_workspace_symbols", { request, query })),
 	markRecent: (path: string) => typedError<null, IdeError>(__TAURI_INVOKE("mark_recent", { path })),
+	markdownPreview: (id: string, request: MarkdownPreviewRequest) => typedError<null, IdeError>(__TAURI_INVOKE("markdown_preview", { id, request })),
 	/**
 	 *  Completion of the `<dependency>` coordinate the caret (`offset`, UTF-16) sits
 	 *  in the value of in the POM `doc`, from the local repository and Maven Central.
@@ -15059,11 +15060,14 @@ export type MarkdownDefaultViewMode =
 
 export type MarkdownPreviewLayout = "sideBySide" | "stacked";
 
+export type MarkdownPreviewRequest = { type: "open"; width: number | null; height: number | null; background: string | null } | { type: "place"; x: number | null; y: number | null; width: number | null; height: number | null } | { type: "hide" } | { type: "snapshot"; request: number } | { type: "paint"; request: number; parent: boolean } | { type: "update"; payload: string } | { type: "close" } | { type: "report"; payload: string };
+
 /**  Languages & Frameworks › Markdown. Like IDEA's, it is application-level only. */
 export type MarkdownSettings = {
 	/**  Initial layout mode when opening or restoring a Markdown tab (`remember` uses the last chosen mode). */
 	defaultViewMode?: MarkdownDefaultViewMode,
 	previewLayout?: MarkdownPreviewLayout,
+	restoreReadingPosition?: boolean,
 	/**  Preview (and notebook Markdown cell) font size in px; unset follows the editor font size. */
 	previewFontSize?: number | null,
 	/**  How single newlines inside a paragraph are rendered in the Markdown preview. */
