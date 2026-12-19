@@ -19,6 +19,7 @@ let anonymous = 0;
 
 function publish() {
   setContext("popupOpen", layers.length + anonymous > 0);
+  setContext("popupLayerOpen", layers.length > 0);
 }
 
 export interface LayerHandle {

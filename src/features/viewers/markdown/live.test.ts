@@ -2,7 +2,16 @@ import { EditorSelection, EditorState } from "@codemirror/state";
 import { BlockType, EditorView, type BlockInfo } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { _emitEditorEvent, editorContributions, type EditorDocContext } from "@/editor/api";
-import { installMarkdownSourceScroll, registerMarkdownLiveSource, scrollMarkdownSource, useLiveMarkdown } from "./live";
+import { fileInput, useTabs } from "@/editor/core/controller";
+import { activateTab, closeTab, initialTabsState, openTab } from "@/editor/core/model/tabs";
+import { useProject } from "@/platform/project";
+import {
+  installMarkdownSourceScroll,
+  publishPreviewTop,
+  registerMarkdownLiveSource,
+  scrollMarkdownSource,
+  useLiveMarkdown,
+} from "./live";
 
 const ctx: EditorDocContext = { doc: 1, path: "/p/README.md", language: "markdown", uiMode: null, readOnly: false };
 
@@ -85,6 +94,35 @@ describe("Markdown source scroll", () => {
       view.destroy();
       expect(state().caretSeq).toBe(before + 1);
     });
+  });
+
+  it("starts a reopened preview at the top when reading position restoration is disabled", () => {
+    const previousSettings = useProject.getState().settings;
+    const previousTabs = useTabs.getState();
+    try {
+      const initial = initialTabsState();
+      const pane = initial.activePane;
+      const first = openTab(initial, pane, fileInput(ctx.path));
+      const second = openTab(first.state, pane, fileInput("/p/other.md"));
+      useTabs.setState(second.state, true);
+      publishPreviewTop(ctx.path, 320, { line: 1, offset: 12 });
+      useProject.setState({ settings: { languages: { markdown: { restoreReadingPosition: false } } } } as never);
+
+      useTabs.setState(activateTab(second.state, pane, first.tabId), true);
+      expect(useLiveMarkdown.getState()[ctx.path]).toMatchObject({
+        previewTop: 320,
+        previewAnchor: { line: 1, offset: 12 },
+      });
+
+      const closed = closeTab(useTabs.getState(), pane, first.tabId);
+      useTabs.setState(closed, true);
+      useTabs.setState(openTab(closed, pane, fileInput(ctx.path)).state, true);
+      expect(useLiveMarkdown.getState()[ctx.path]?.previewTop).toBe(0);
+      expect(useLiveMarkdown.getState()[ctx.path]?.previewAnchor).toBeUndefined();
+    } finally {
+      useProject.setState({ settings: previousSettings });
+      useTabs.setState(previousTabs, true);
+    }
   });
 
   function sourceBlock(lineNumber: number, top: number, height: number): BlockInfo {

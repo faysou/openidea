@@ -24,7 +24,6 @@ import { EditorSelection, Text } from "@codemirror/state";
 import { editorController, useTabErrors, useTabs } from "@/editor/core/controller";
 import { Direction, EditorView } from "@codemirror/view";
 import { call, commands, onIdeEvent, type ProjectInfo } from "@/platform/ipc";
-import { openExternalUrl } from "@/platform/openUrl";
 import { editorPrefs, useEditorPrefs } from "@/platform/editorSettings";
 import { executeAction } from "@/platform/actions";
 import {
@@ -36,7 +35,7 @@ import {
 } from "@/platform/languageSettings";
 import { previewBlockCommands } from "@/platform/markdownCommands";
 import { useProject } from "@/platform/project";
-import { maybeEditorService, notifications, registerFontZoomSurface, usePaneShown } from "@/workbench/contributions";
+import { notifications, registerFontZoomSurface, usePaneShown } from "@/workbench/contributions";
 import { useToolWindowLayout, viewModeOf } from "@/workbench/toolwindows/store";
 import { editorsFor, setShownLine } from "@/editor/api";
 import { POINTER_DRAG_SLOP } from "@/editor/core/cm/prefs";
@@ -78,6 +77,7 @@ import {
   useLiveMarkdown,
 } from "./live";
 import { MarkdownFontZoomIndicator, useMarkdownFontZoomIndicator } from "./MarkdownFontZoomIndicator";
+import { navigatePreviewLink } from "./previewLinks";
 import { previewElementForLine, previewLineAtClick, pulsePreviewLine } from "./previewNavigation";
 import { stabilizePreviewTarget } from "./previewReveal";
 import { subscribeTheme, themeKey } from "@/platform/themeWatch";
@@ -113,11 +113,10 @@ import { wheelZoomStep } from "@/platform/wheelZoom";
 import { setContext } from "@/platform/context";
 import { iconNode } from "@/ui/iconNode";
 import { create } from "zustand";
-import { isMarkdownPath, isMdxPath } from "../fileKinds";
-import { PreviewFind } from "./PreviewFind";
+import { isMdxPath } from "../fileKinds";
 import { attachPanZoom } from "../panZoom";
 import { createPreviewImageLoader, imageUrl, isPlaceholder, placeholderUrl, type ImageSize } from "../previewImages";
-import { mediaBlobUrl, resolveDocsRootAssetPath, resolveDocsRootDocLink } from "../previewMedia";
+import { mediaBlobUrl, previewRoots, resolveDocsRootAssetPath } from "../previewMedia";
 import { usePreviewSourcePath } from "../usePreviewSourcePath";
 import { patchPreviewBlocks, hasPreviewBlocks, preparePreviewBlocks, needsPreviewPreparation } from "./previewBlocks";
 import { trackMarkdownCopy } from "./markdownCopy";
@@ -129,7 +128,12 @@ import { createPreviewWorker } from "./previewWorker";
 import { markTableMath, hasPreviewMathMarkup as hasMathMarkup } from "./tableMath";
 import { syncBalancedTableColumns } from "./tableAutoBalance";
 import { syncTableColumnWidths, useTableColumnResize } from "./tableColumnWidths";
+import { IsolatedMarkdownPreview } from "./IsolatedMarkdownPreview";
+import { reportPreview, requestPreviewImage, supportsIsolatedMarkdownPreview } from "./isolatedPreview";
 import { analyzeAndPreprocessMdx } from "./mdxStatic";
+import { isolatedMdx } from "./isolatedMdx";
+import { PreviewFind } from "./PreviewFind";
+import { previewFontZoomStep } from "./previewFontActions";
 
 const LazyMdxLivePreview = lazyComponent(() => import("./MdxLivePreview").then((m) => m.MdxLivePreview));
 const LazyMarkdownRichEditor = lazyComponent(() =>
@@ -144,22 +148,6 @@ export const useMdxTabExecution = create<{ byTab: Record<string, MdxTabChoice> }
 
 export function setMdxTabExecution(tabId: string, choice: MdxTabChoice): void {
   useMdxTabExecution.setState((s) => ({ byTab: { ...s.byTab, [tabId]: choice } }));
-}
-
-/**
- * Line of the heading `anchor` in the Markdown file `path`, from an open editor's text (unsaved
- * edits included) or else the file on disk; undefined when the file is not Markdown, cannot be
- * read or has no such heading.
- */
-async function anchorLine(path: string, anchor: string): Promise<number | undefined> {
-  if (!isMarkdownPath(path, "source")) return undefined;
-  const open = editorsFor(path)[0];
-  const text = open ? open.view.state.doc.toString() : await call(commands.fsReadText(path)).catch(() => null);
-  return (text === null ? null : headingLine(text, anchor)) ?? undefined;
-}
-
-function openExternal(url: string) {
-  void openExternalUrl(url, { allowHandlers: true }).catch(() => {});
 }
 
 /** Wrapper that gives each preview image its own ⌘/Ctrl+wheel pan/zoom, like a Mermaid diagram. */
@@ -197,6 +185,10 @@ function sideDockChanged(next: ReturnType<typeof useToolWindowLayout.getState>, 
   return (["left", "right"] as const).some((side) => docked(next, side) !== docked(prev, side));
 }
 
+function useMarkdownRunCommands() {
+  return useProject((s) => !!s.project?.trusted && markdownCommandSettings(s.settings).runCommands);
+}
+
 export function MarkdownEditor({
   path,
   tabId,
@@ -214,6 +206,11 @@ export function MarkdownEditor({
   const mode = useMarkdownMode(tabId, path);
   const tabError = useTabErrors((s) => s[tabId]);
   const shown = usePaneShown();
+  const [inline, setInline] = useState(false);
+  const runCommands = useMarkdownRunCommands();
+  const separate =
+    !draftView && !inline && !runCommands && actionsInTabs && supportsIsolatedMarkdownPreview() && !isVirtualUri(path);
+  const fallback = useMemo(() => () => setInline(true), []);
   const stacked = useMarkdownPreviewLayout() === "stacked";
   const sourcePath = usePreviewSourcePath(path, tabId, !draftView && shown && mode !== "editor");
   const filePath = draftView ? "" : path;
@@ -340,7 +337,23 @@ export function MarkdownEditor({
               {mode === "live" && !isMdx ? (
                 <LazyMarkdownRichEditor path={sourcePath} filePath={filePath} tabId={tabId} draftView={draftView} />
               ) : isMdx ? (
-                <MdxPreviewPane path={sourcePath} filePath={path} tabId={tabId} sync={mode === "split"} />
+                <MdxPreviewPane
+                  path={sourcePath}
+                  filePath={path}
+                  tabId={tabId}
+                  sync={mode === "split"}
+                  separate={separate}
+                  onFailure={fallback}
+                />
+              ) : separate ? (
+                <IsolatedMarkdownPreview
+                  tabId={tabId}
+                  path={sourcePath}
+                  filePath={path}
+                  sync={mode === "split"}
+                  shown={shown}
+                  onFailure={fallback}
+                />
               ) : (
                 <MarkdownPreview
                   path={sourcePath}
@@ -472,7 +485,10 @@ function attachCodeCopy(pre: HTMLElement, source: string) {
     const range = pre.ownerDocument.createRange();
     range.selectNodeContents(pre);
     const copy = renderedCopySource(pre, range);
-    void writeClipboardText(text).then(
+    const copied = globalThis.openideaMarkdownPreviewId
+      ? reportPreview({ type: "copy", text })
+      : writeClipboardText(text);
+    void copied.then(
       () => {
         noteCopySource(text, copy);
         clearTimeout(timer);
@@ -552,18 +568,26 @@ function MdxPreviewPane({
   filePath,
   tabId,
   sync,
+  separate,
+  onFailure,
 }: {
   path: string;
-  filePath: string;
   tabId: string;
   sync: boolean;
+  filePath: string;
+  separate: boolean;
+  onFailure: () => void;
 }) {
+  const shown = usePaneShown();
   const rawText = useLiveMarkdown((s) => s[path]?.text) ?? Text.empty;
   const fontZoom = useLiveMarkdown((s) => s[path]?.fontZoom ?? 0);
   const fontSize = useMarkdownPreviewFontSize();
   const policy = useMdxExecutionPolicy();
   const project = useProject((s) => s.project);
   const tabChoice = useMdxTabExecution((s) => s.byTab[tabId]);
+  const changeMdxMode = useMemo(() => (live: boolean) => setMdxTabExecution(tabId, live ? "run" : "safe"), [tabId]);
+  const [inlineMedia, setInlineMedia] = useState(false);
+  const showInlineMedia = useMemo(() => () => setInlineMedia(true), []);
 
   const rawString = useMemo(() => rawText.toString(), [rawText]);
   const analysis = useMemo(() => analyzeAndPreprocessMdx(rawString), [rawString]);
@@ -636,15 +660,17 @@ function MdxPreviewPane({
     ownerTrusted &&
     policy !== "off" &&
     (tabChoice === "run" || (tabChoice === undefined && policy === "trusted" && analysis.hasExecutableCode));
+  const mdxTrusted = ownerTrusted && policy !== "off";
+  const nativePreview = separate && (mdxTrusted || !inlineMedia);
 
-  if (liveActive) {
+  if (liveActive && !separate) {
     return (
       <LazyMdxLivePreview
         key={filePath}
         path={filePath}
         text={rawString}
         fontSize={Math.max(4, fontSize + fontZoom)}
-        onExitLive={() => setMdxTabExecution(tabId, "safe")}
+        onExitLive={() => changeMdxMode(false)}
       />
     );
   }
@@ -671,7 +697,8 @@ function MdxPreviewPane({
     void executeAction("project.trust");
   };
 
-  const showBanner = !virtualDoc && policy !== "off" && (ownerTrusted || analysis.hasExecutableCode);
+  const showBanner =
+    !virtualDoc && policy !== "off" && (ownerTrusted || analysis.hasExecutableCode) && !(nativePreview && ownerTrusted);
 
   return (
     <div className={styles.mdxPreviewStack}>
@@ -693,11 +720,11 @@ function MdxPreviewPane({
                   <T>Trust Project</T>
                 </Button>
               ) : null
-            ) : ownerTrusted ? (
+            ) : ownerTrusted && !liveActive ? (
               <Button
                 variant={analysis.hasExecutableCode ? "primary" : "secondary"}
                 size="small"
-                onClick={() => setMdxTabExecution(tabId, "run")}
+                onClick={() => changeMdxMode(true)}
               >
                 <T>Run JSX</T>
               </Button>
@@ -705,7 +732,24 @@ function MdxPreviewPane({
           </div>
         </div>
       )}
-      <MarkdownPreview path={path} filePath={filePath} tabId={tabId} sync={sync} overrideSource={staticText} />
+      {!nativePreview && (
+        <MarkdownPreview path={path} filePath={filePath} tabId={tabId} sync={sync} overrideSource={staticText} />
+      )}
+      {nativePreview && (
+        <IsolatedMarkdownPreview
+          path={path}
+          filePath={filePath}
+          tabId={tabId}
+          sync={sync && !liveActive}
+          shown={shown}
+          mdx
+          mdxTrusted={mdxTrusted}
+          liveMdx={liveActive}
+          onMdxModeChange={changeMdxMode}
+          onInlineMedia={showInlineMedia}
+          onFailure={onFailure}
+        />
+      )}
     </div>
   );
 }
@@ -721,35 +765,38 @@ function sourceViewOf(path: string, tabId: string, draftView: EditorView | undef
   );
 }
 
-function MarkdownPreview({
+export function MarkdownPreview({
   path,
-  filePath,
+  filePath = path,
   tabId,
   sync,
   overrideSource,
   draftView,
+  mdx = isMdxPath(filePath),
+  nativeMdxMedia = false,
+  findRequest,
+  onContentReady,
+  onSettled,
+  awaitingPresentation,
 }: {
   path: string;
-  filePath: string;
+  filePath?: string;
   tabId: string;
   sync: boolean;
   overrideSource?: Text;
   draftView?: EditorView;
+  mdx?: boolean;
+  nativeMdxMedia?: boolean;
+  findRequest?: number;
+  onContentReady?: (text: Text) => void;
+  onSettled?: (text: Text, preview: HTMLElement) => void;
+  awaitingPresentation?: boolean;
 }) {
   const shown = usePaneShown();
   const setPreviewHighlight = usePreviewHighlights();
   const project = useProject((s) => s.project);
-  const runCommands = useProject((s) => !!s.project?.trusted && markdownCommandSettings(s.settings).runCommands);
-  const allowedRoots = useMemo(() => {
-    if (!project) return [path.slice(0, Math.max(0, path.lastIndexOf("/"))) || "/"];
-    const roots = [project.root];
-    if (project.workspace?.projects) {
-      for (const member of project.workspace.projects) {
-        if (!roots.includes(member)) roots.push(member);
-      }
-    }
-    return roots;
-  }, [path, project]);
+  const runCommands = useMarkdownRunCommands();
+  const allowedRoots = useMemo(() => previewRoots(project, path), [path, project]);
   const liveText = useLiveMarkdown((s) => s[path]?.text);
   const edit = useLiveMarkdown((s) => s[path]?.edit ?? null);
   const text = overrideSource ?? liveText;
@@ -890,6 +937,7 @@ function MarkdownPreview({
   const linkRequest = useRef(0);
   /** Where the pointer went down, the selection before the browser started a new one, and whether it dragged since. */
   const pointerDown = useRef<{ x: number; y: number; selection: SelectionEnds | null; dragged: boolean } | null>(null);
+  const mathFlight = useRef<ReturnType<typeof renderParallelMath>>(undefined);
   const blocks = useRef<ReturnType<typeof blocksOf>>([]);
   const theme = useSyncExternalStore(subscribeTheme, themeKey, () => "");
   const diagrams = useRef<Node[]>([]);
@@ -905,6 +953,7 @@ function MarkdownPreview({
   /** The offset a mount restore clamped short of (content not drawn yet), retried on the next settle. */
   const restoreRetry = useRef<number | null>(null);
   const restoreAnchor = useRef<LiveMarkdown["previewAnchor"]>(undefined);
+  const restoreAtTop = useRef(false);
   const scrollFrame = useRef(0);
   /** `<details>` the reader opened or closed, by position: each edit re-renders them as written. */
   const toggled = useRef(new Map<number, boolean>());
@@ -962,7 +1011,6 @@ function MarkdownPreview({
         if (content.parentElement !== root) root.replaceChildren(content);
       }
     }
-    let stopMath: (() => void) | undefined;
     const content = root.firstElementChild;
     if (hasMath && content instanceof HTMLElement) {
       const renderRemaining = () => {
@@ -971,12 +1019,19 @@ function MarkdownPreview({
       };
       if (renderSvg) {
         const line = useLiveMarkdown.getState()[path]?.topLine ?? 0;
-        stopMath = renderParallelMath(content, root, line, () => {
+        const math = renderParallelMath(content, root, line, () => {
           renderRemaining();
           setGraphicsDrawn((n) => n + 1);
         });
+        mathFlight.current = math;
+        if (math && onContentReady) {
+          content.setAttribute("data-equations-pending", "");
+          void math.done.then(() => {
+            if (mathFlight.current === math) content.removeAttribute("data-equations-pending");
+          });
+        }
       }
-      if (!stopMath) renderRemaining();
+      if (!mathFlight.current) renderRemaining();
     }
     root.querySelectorAll("details").forEach((d, i) => {
       const open = toggled.current.get(i);
@@ -987,7 +1042,9 @@ function MarkdownPreview({
     blocks.current = blocksOf(root, renderedSource);
     invalidatePreviewIndex(root);
     return () => {
-      stopMath?.();
+      mathFlight.current?.stop();
+      mathFlight.current = undefined;
+      content?.removeAttribute("data-equations-pending");
       if (view && rendered.ready && !largePreview(markup)) {
         parkedPreviews.set(
           view,
@@ -996,7 +1053,19 @@ function MarkdownPreview({
         );
       }
     };
-  }, [markup, renderedSource, renderedBreaks, rendered.ready, slot, renderSvg, hasMath, path, filePath, runCommands]);
+  }, [
+    markup,
+    renderedSource,
+    renderedBreaks,
+    rendered.ready,
+    slot,
+    renderSvg,
+    hasMath,
+    onContentReady,
+    path,
+    filePath,
+    runCommands,
+  ]);
 
   const { handleRef: tableColHandleRef, handleProps: tableColHandleProps } = useTableColumnResize(
     previewPaneRef,
@@ -1014,11 +1083,64 @@ function MarkdownPreview({
   // Reuse cached diagrams before paint and keep their SVGs visible during source edits
   useLayoutEffect(() => {
     const root = ref.current;
-    if (!root || !shown || !hasMermaid(root)) return;
+    if (!root || !shown) return;
+    let frame = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let live = true;
+    const cancelSettling = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+    const settle = () => {
+      if (!onSettled || !rendered.ready) return;
+      cancelSettling();
+      const ready = () => {
+        cancelSettling();
+        const anchor = restoreAnchor.current;
+        if (!sync && restoreAtTop.current && !awaitingPresentation) {
+          root.scrollTop = 0;
+          scrolledTo.current = 0;
+          restoreAtTop.current = false;
+        }
+        if (!sync && anchor && !awaitingPresentation) {
+          const offset = () => previewOffsetForLine(blocks.current, anchor.line, root.scrollHeight) + anchor.offset;
+          root.scrollTop = offset();
+          scrolledTo.current = root.scrollTop;
+          restoreAnchor.current = undefined;
+          const target = previewElementForLine(root, anchor.line);
+          if (target) cancelReveal.current = stabilizePreviewTarget(root, target, undefined, offset);
+          publishPreviewTop(path, root.scrollTop, anchor);
+          void reportPreview({ type: "scroll", top: root.scrollTop, anchor }).catch(() => {});
+        }
+        onSettled(renderedSource, root);
+      };
+      const afterMath = () => {
+        if (!live) return;
+        // The native presentation callback handles the first paint of a hidden WebView.
+        if (awaitingPresentation || document.visibilityState === "hidden") {
+          queueMicrotask(() => {
+            if (live) ready();
+          });
+          return;
+        }
+        frame = requestAnimationFrame(() => {
+          frame = requestAnimationFrame(ready);
+        });
+        timer = setTimeout(ready, 1000);
+      };
+      if (mathFlight.current) void mathFlight.current.done.then(afterMath);
+      else afterMath();
+    };
+    if (!hasMermaid(root)) {
+      settle();
+      return () => {
+        live = false;
+        cancelSettling();
+      };
+    }
     const editor = slot?.live;
     let waiting = false;
     let pass: ReturnType<typeof renderMermaidIn> | undefined;
-    let live = true;
     const shouldDefer = (hasPrevious: boolean) => {
       if (!hasPrevious || !editor || !editingMarkdown || !sync) {
         return false;
@@ -1038,7 +1160,20 @@ function MarkdownPreview({
         return true;
       });
       pass = next;
-      if (next.async) void next.done.then(() => live && pass === next && setGraphicsDrawn((n) => n + 1));
+      if (next.async) {
+        void next.done.then(
+          () => {
+            if (!live || pass !== next) return;
+            setGraphicsDrawn((n) => n + 1);
+            settle();
+          },
+          () => {
+            if (live && pass === next) settle();
+          },
+        );
+      } else {
+        settle();
+      }
     };
     const resume = () => {
       if (!live) return;
@@ -1054,10 +1189,25 @@ function MarkdownPreview({
     return () => {
       live = false;
       pass?.cancel();
+      cancelSettling();
       off();
       editor?.dom.removeEventListener("focusout", afterBlur);
     };
-  }, [editingMarkdown, markup, nextSource, overrideSource, path, renderedSource, shown, slot, sync, theme]);
+  }, [
+    editingMarkdown,
+    markup,
+    nextSource,
+    onSettled,
+    awaitingPresentation,
+    overrideSource,
+    path,
+    rendered.ready,
+    renderedSource,
+    shown,
+    slot,
+    sync,
+    theme,
+  ]);
 
   // Images and code highlighting after each render.
   useEffect(() => {
@@ -1161,7 +1311,7 @@ function MarkdownPreview({
         bindImageUrl(img, src, false);
         return;
       }
-      if (isMdxPath(filePath) && src.trim().startsWith("/")) {
+      if (mdx && !onSettled && src.trim().startsWith("/")) {
         void resolveDocsRootAssetPath(filePath, src, allowedRoots).then((resolved) => {
           if (!live) return;
           if (resolved) {
@@ -1207,14 +1357,48 @@ function MarkdownPreview({
         img.title = tx("Remote images are not loaded");
         return;
       }
-      images.load(img, target.path);
+      if (onSettled) {
+        void requestPreviewImage(target.path, mdx && src.trim().startsWith("/") ? src : undefined).then(
+          (url) => {
+            if (live) bindImageUrl(img, url, true);
+          },
+          () => {
+            if (live) img.classList.add(styles.blocked!);
+          },
+        );
+      } else {
+        images.load(img, target.path);
+      }
     });
+    const mediaUrls = new Map<string, Promise<string | null>>();
     const mediaEls = [...root.querySelectorAll<HTMLMediaElement>("video[data-src], audio[data-src]")];
     mediaEls.forEach((media) => {
       const src = media.dataset.src ?? "";
       if (/^data:(?:video|audio)\//i.test(src)) {
         if (!media.getAttribute("preload")) media.preload = "metadata";
         if (media.getAttribute("src") !== src) media.src = src;
+        return;
+      }
+      if (nativeMdxMedia) {
+        let pending = mediaUrls.get(src);
+        if (!pending) {
+          pending = isolatedMdx
+            .media(src)
+            .then((data) => {
+              if (!live || !data) return null;
+              return URL.createObjectURL(new Blob([data.bytes], { type: data.mime }));
+            })
+            .catch(() => null);
+          mediaUrls.set(src, pending);
+        }
+        void pending.then((url) => {
+          if (!live) return;
+          if (url) {
+            if (!media.getAttribute("preload")) media.preload = "metadata";
+            media.src = url;
+            setGraphicsDrawn((n) => n + 1);
+          } else media.classList.add(styles.blocked!);
+        });
         return;
       }
       const loadMediaPath = (targetPath: string) => {
@@ -1230,7 +1414,7 @@ function MarkdownPreview({
           () => live && media.classList.add(styles.blocked!),
         );
       };
-      if (isMdxPath(filePath) && src.trim().startsWith("/")) {
+      if (mdx && src.trim().startsWith("/")) {
         void resolveDocsRootAssetPath(filePath, src, allowedRoots).then((resolved) => {
           if (!live) return;
           if (resolved) {
@@ -1257,7 +1441,18 @@ function MarkdownPreview({
         video.poster = poster;
         return;
       }
-      if (isMdxPath(filePath) && poster.trim().startsWith("/")) {
+      if (nativeMdxMedia) {
+        const target = resolveLink(filePath, poster);
+        if (target?.kind === "file") {
+          void requestPreviewImage(target.path, poster.trim().startsWith("/") ? poster : undefined)
+            .then((url) => {
+              if (live) video.poster = url;
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (mdx && poster.trim().startsWith("/")) {
         void resolveDocsRootAssetPath(filePath, poster, allowedRoots).then((resolved) => {
           if (live && resolved) {
             void imageUrl(resolved).then((url) => {
@@ -1284,8 +1479,12 @@ function MarkdownPreview({
         img.onload = null;
         img.onerror = null;
       }
+      for (const pending of mediaUrls.values())
+        void pending.then((url) => {
+          if (url) URL.revokeObjectURL(url);
+        });
     };
-  }, [allowedRoots, filePath, markup, shown]);
+  }, [allowedRoots, filePath, markup, mdx, nativeMdxMedia, onSettled, shown]);
 
   // A hidden or parked preview keeps the layout of its local images, not their data.
   useEffect(() => {
@@ -1319,7 +1518,7 @@ function MarkdownPreview({
 
   useLayoutEffect(() => {
     follower.current?.align();
-  }, [path, sync, markup, sourceOffsets, graphicsDrawn, fontZoom, fontSize]);
+  }, [path, sync, markup, sourceOffsets, graphicsDrawn, fontZoom, fontSize, awaitingPresentation]);
 
   useEffect(() => {
     const root = ref.current;
@@ -1490,9 +1689,16 @@ function MarkdownPreview({
     const interrupt = () => {
       if (restoreAnchor.current) restoreRetry.current = null;
       restoreAnchor.current = undefined;
+      restoreAtTop.current = false;
     };
     const onScroll = () => {
-      if (restoreAnchor.current) return;
+      // The native window can scroll during its first presentation.
+      if (awaitingPresentation || restoreAnchor.current) return;
+      if (restoreAtTop.current) {
+        // WebKit can scroll after presenting the window, while equations still settle.
+        if (root.scrollTop !== 0) root.scrollTop = 0;
+        return;
+      }
       // A clamped restore keeps the saved offset until it is applied in full.
       if (restoreRetry.current !== null && Math.abs(root.scrollTop - (scrolledTo.current ?? -1)) < 1) return;
       const top = root.scrollTop;
@@ -1508,6 +1714,7 @@ function MarkdownPreview({
         anchor = { line, offset };
       }
       publishPreviewTop(path, top, anchor);
+      if (onSettled) reportPreview({ type: "scroll", top, anchor }).catch(() => {});
     };
     const surface = root.parentElement?.parentElement ?? root;
     const events = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
@@ -1517,23 +1724,33 @@ function MarkdownPreview({
       for (const event of events) surface.removeEventListener(event, interrupt, true);
       root.removeEventListener("scroll", onScroll);
     };
-  }, [path, sync]);
+  }, [path, sync, onSettled, awaitingPresentation]);
 
   // Restore it on mount; in split mode the sync effect positions the preview.
   useLayoutEffect(() => {
     const root = ref.current;
     restoreAnchor.current = undefined;
-    if (!root || sync) return;
+    if (!root) return;
+    if (sync) {
+      restoreAtTop.current = false;
+      return;
+    }
     const state = useLiveMarkdown.getState()[path];
     const saved = state?.previewTop ?? 0;
     restoreAnchor.current = saved > 0 ? state?.previewAnchor : undefined;
-    if (saved <= 0) return;
-    root.scrollTop = saved;
+    if (onSettled && awaitingPresentation) restoreAtTop.current = saved === 0;
+    if (saved <= 0 && awaitingPresentation !== false) return;
+    const anchor = restoreAnchor.current;
+    const target =
+      anchor && blocks.current.length
+        ? previewOffsetForLine(blocks.current, anchor.line, root.scrollHeight) + anchor.offset
+        : saved;
+    root.scrollTop = target;
     scrolledTo.current = root.scrollTop;
     // Images and diagrams draw after this first paint; a clamped offset is
     // applied again by the settle effect below.
-    restoreRetry.current = root.scrollTop < saved ? saved : null;
-  }, [path, sync]);
+    restoreRetry.current = root.scrollTop < target ? target : null;
+  }, [path, sync, awaitingPresentation, onSettled]);
 
   // Equation and image layout can change the height of blocks above the reader.
   useLayoutEffect(() => {
@@ -1582,7 +1799,7 @@ function MarkdownPreview({
   // Preview only: go where the hidden editor's caret was sent (Structure, Go to Symbol, Back/Forward…).
   useLayoutEffect(() => {
     const root = ref.current;
-    if (!root || !shown || caretSeq === seenCaret.current) return;
+    if (!root || !shown || caretSeq === seenCaret.current || awaitingPresentation) return;
     // First-open navigation can arrive before the destination’s Markdown is rendered.
     if (!sync && renderedSource !== text) return;
     seenCaret.current = caretSeq;
@@ -1590,6 +1807,7 @@ function MarkdownPreview({
     seenNav.current = navSeq;
     if (sync) return;
     restoreAnchor.current = undefined;
+    restoreAtTop.current = false;
     if (find && find.currentMatchIndex >= 0) {
       const { current } = findPreviewMatches(root, find);
       if (current) {
@@ -1625,13 +1843,14 @@ function MarkdownPreview({
       );
     }
     if (navigated) cancelPulse.current = pulsePreviewLine(root, caretLine, styles.navPulse ?? "");
-  }, [caretSeq, caretLine, navSeq, shown, sync, path, find, renderedSource, text]);
+  }, [caretSeq, caretLine, navSeq, shown, sync, path, find, renderedSource, text, awaitingPresentation]);
 
   // Search (⌘F) and selection occurrence highlights in the preview.
   useLayoutEffect(() => {
     const root = ref.current;
     if (!root || !shown) return;
     const applyFind = () => {
+      if (awaitingPresentation) return;
       if (!find) {
         seenFindMatch.current = null;
         setPreviewHighlight(FIND_HIGHLIGHT, root, []);
@@ -1643,6 +1862,7 @@ function MarkdownPreview({
         openDetailsContaining(current, root, toggled.current);
         if (seenFindMatch.current !== find.currentMatchIndex) {
           restoreAnchor.current = undefined;
+          restoreAtTop.current = false;
           seenFindMatch.current = find.currentMatchIndex;
           if (revealPreviewRange(current, root) && !sync) {
             scrolledTo.current = root.scrollTop;
@@ -1703,7 +1923,7 @@ function MarkdownPreview({
       document.removeEventListener("selectionchange", onSelectionChange);
       root.removeEventListener("toggle", applyAll, true);
     };
-  }, [markup, path, shown, sync, find, editorSelection, highlightSelection, setPreviewHighlight]);
+  }, [markup, path, shown, sync, find, editorSelection, highlightSelection, setPreviewHighlight, awaitingPresentation]);
 
   useEffect(() => {
     const root = ref.current;
@@ -1718,6 +1938,17 @@ function MarkdownPreview({
   useEffect(() => {
     const root = ref.current;
     if (!root) return;
+    const zoomPreview = (delta: number) => {
+      if (onSettled) reportPreview({ type: "zoom", delta }).catch(() => {});
+      else stepZoom(delta);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const delta = previewFontZoomStep(event);
+      if (!delta) return;
+      event.preventDefault();
+      event.stopPropagation();
+      zoomPreview(delta);
+    };
     const onWheel = (e: WheelEvent) => {
       if (!editorPrefs().general.wheelZoom) return;
       const zoom = wheelZoomStep(e);
@@ -1726,7 +1957,7 @@ function MarkdownPreview({
       if ((e.target as Element | null)?.closest?.('[data-zoomed="true"]')) return;
       e.preventDefault();
       e.stopPropagation();
-      if (zoom) stepZoom(zoom);
+      if (zoom) zoomPreview(zoom);
     };
     const onPreviewWheel = (e: WheelEvent) => {
       if (
@@ -1765,36 +1996,43 @@ function MarkdownPreview({
     };
     root.addEventListener("wheel", onPreviewWheel, { passive: false });
     root.addEventListener("wheel", onWheel, { capture: true, passive: false });
-    const release = registerFontZoomSurface(root, stepZoom);
+    if (onSettled) root.addEventListener("keydown", onKeyDown);
+    const release = registerFontZoomSurface(root, zoomPreview);
     return () => {
       root.removeEventListener("wheel", onWheel, { capture: true });
       root.removeEventListener("wheel", onPreviewWheel);
+      if (onSettled) root.removeEventListener("keydown", onKeyDown);
       release();
       const focused = document.activeElement;
       if (!focused || focused === document.body || root.contains(focused)) setContext("markdownPreviewFocus", false);
     };
-  }, [path, stepZoom]);
+  }, [path, onSettled, stepZoom]);
 
   // Preview only: the line on screen when shown, then as the user scrolls;
   // cleared when the editor is back or the preview goes away.
   useEffect(() => {
     const root = ref.current;
-    if (!root || sync || !shown) return;
-    setShownLine(path, previewLineAtOffset(blocks.current, root.scrollTop));
+    if (!root || sync || !shown || awaitingPresentation) return;
+    const line = previewLineAtOffset(blocks.current, root.scrollTop);
+    setShownLine(path, line);
+    if (onSettled) reportPreview({ type: "shownLine", line }).catch(() => {});
     return () => setShownLine(path, null);
-  }, [sync, path, shown]);
+  }, [onSettled, sync, path, shown, awaitingPresentation]);
   useEffect(() => () => cancelAnimationFrame(scrollFrame.current), []);
 
   const onScroll = () => {
     const root = ref.current;
-    if (!root || sync || scrollFrame.current || restoreAnchor.current) return;
+    if (!root || sync || scrollFrame.current || awaitingPresentation || restoreAnchor.current || restoreAtTop.current)
+      return;
     scrollFrame.current = requestAnimationFrame(() => {
       scrollFrame.current = 0;
       const own = scrolledTo.current !== null && Math.abs(root.scrollTop - scrolledTo.current) < 1;
       if (own) return;
       scrolledTo.current = null;
       restoreRetry.current = null;
-      setShownLine(path, previewLineAtOffset(blocks.current, root.scrollTop));
+      const line = previewLineAtOffset(blocks.current, root.scrollTop);
+      setShownLine(path, line);
+      if (onSettled) reportPreview({ type: "shownLine", line }).catch(() => {});
     });
   };
 
@@ -1875,28 +2113,37 @@ function MarkdownPreview({
         });
       }
     };
-    if (target.kind === "external") openExternal(target.url);
-    else if (target.kind === "anchor") scrollTo(target.id);
-    else if (target.path === filePath && target.anchor) scrollTo(target.anchor);
-    else
-      void (async () => {
-        if (originLine !== null) {
-          if (sync && slot) editorController().recordClickedLine(slot, originLine);
-          else recordPreviewLine(originLine, "select.pointer", false);
-        }
-        const docsTarget =
-          isMdxPath(filePath) && rawHref.trim().startsWith("/")
-            ? await resolveDocsRootDocLink(filePath, rawHref, allowedRoots)
-            : null;
-        const dest = docsTarget ?? target;
-        const line = dest.line ?? (dest.anchor ? await anchorLine(dest.path, dest.anchor) : undefined);
-        if (request !== linkRequest.current) return;
-        await maybeEditorService()?.openFile(dest.path, {
-          focus: true,
-          ...(line !== undefined ? { selection: { line, col: 0 } } : {}),
-        });
-      })();
+    if (target.kind === "anchor") scrollTo(target.id);
+    else if (target.kind === "file" && target.path === filePath && target.anchor) scrollTo(target.anchor);
+    else if (onSettled) {
+      const docsHref = mdx && rawHref.trim().startsWith("/") ? rawHref : undefined;
+      void reportPreview({ type: "navigate", target, docsHref }).catch(() => {});
+    } else {
+      if (target.kind === "file" && originLine !== null) {
+        if (sync && slot) editorController().recordClickedLine(slot, originLine);
+        else recordPreviewLine(originLine, "select.pointer", false);
+      }
+      const docsLink =
+        mdx && rawHref.trim().startsWith("/") ? { filePath, href: rawHref, roots: allowedRoots } : undefined;
+      void navigatePreviewLink(target, () => request === linkRequest.current, docsLink);
+    }
   };
+
+  useEffect(() => {
+    if (!shown || !onContentReady || !rendered.ready) return;
+    const math = mathFlight.current;
+    if (!math) {
+      onContentReady(renderedSource);
+      return;
+    }
+    let live = true;
+    void math.first.then(() => {
+      if (live) onContentReady(renderedSource);
+    });
+    return () => {
+      live = false;
+    };
+  }, [onContentReady, rendered.ready, renderedSource, shown]);
 
   return (
     <div
@@ -1906,7 +2153,7 @@ function MarkdownPreview({
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setShortcutFocus(false);
       }}
     >
-      <PreviewFind root={ref} shown={shown} previewOnly={!sync} />
+      <PreviewFind root={ref} shown={shown} native={!!onSettled} previewOnly={!sync} request={findRequest} />
       <div ref={previewPaneRef} className={styles.previewPane}>
         <div
           ref={ref}

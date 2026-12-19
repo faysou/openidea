@@ -47,6 +47,7 @@ import {
   getFileDecoration,
   prepareMenuGroups,
   textEditorWrapperFor,
+  EditorDropHighlightProvider,
   EditorShownProvider,
   EditorTabIdProvider,
   editorTabViewTitle,
@@ -77,7 +78,6 @@ import {
   SplitHandle,
   SplitPanel,
   Tabs,
-  showContextMenu,
   registerDropTarget,
   useSelectionVisibility,
   FILES_DRAG,
@@ -104,6 +104,7 @@ import { layoutPaneIds, nodeId, type LayoutNode, type SplitEdge, type Tab } from
 import { dropZoneAt } from "@/ui/pointerDrag";
 import { disambiguateTitles } from "../model/tabTitles";
 import { TextEditorHost } from "./TextEditorHost";
+import { showContextMenu } from "@/ui/Menu";
 import { FindBar } from "./FindBar";
 import { EditorBanners, VirtualBanner } from "./Banner";
 import { CodeBreadcrumbs } from "./StatusItems";
@@ -778,12 +779,11 @@ const PaneView = memo(function PaneView({ paneId }: { paneId: string }) {
         if (!tab) return;
         e.preventDefault();
         // Contributed groups (Run '…') may read a background tab's file first (bounded wait).
-        const at = { x: e.clientX, y: e.clientY };
+        const at = { x: e.clientX, y: e.clientY, target: e.currentTarget };
         const path = tab.input.kind === "file" ? tab.input.path : undefined;
-        if (!path) return showContextMenu(at, ctrl.tabMenu(paneId, tab));
-        void prepareMenuGroups("editorTab", { paths: [path] }).then(() =>
-          showContextMenu(at, ctrl.tabMenu(paneId, tab)),
-        );
+        const open = () => showContextMenu(at, ctrl.tabMenu(paneId, tab));
+        if (path) void prepareMenuGroups("editorTab", { paths: [path] }).then(open);
+        else void open();
       }}
       trailing={trailing}
     />
@@ -824,21 +824,29 @@ const PaneView = memo(function PaneView({ paneId }: { paneId: string }) {
           aria-labelledby={active ? `editor-${paneId}-tab-${active.id}` : undefined}
           ref={contentRef}
         >
-          {kept.map((tab) => (
-            <EditorSurface key={tab.id} tab={tab} shown={tab === active} kept>
-              {isTextInput(tab.input) ? (
-                <PaneContent paneId={paneId} tab={tab} tabsVisible={!hidden} />
-              ) : (
-                <KindEditor input={tab.input} />
-              )}
-            </EditorSurface>
-          ))}
-          {!active ? (
-            <EmptyEditor />
-          ) : (
-            !kept.includes(active) && <PaneContent paneId={paneId} tab={active} tabsVisible={!hidden} />
+          <EditorDropHighlightProvider value={dropZone}>
+            {kept.map((tab) => (
+              <EditorSurface key={tab.id} tab={tab} shown={tab === active} kept>
+                {isTextInput(tab.input) ? (
+                  <PaneContent paneId={paneId} tab={tab} tabsVisible={!hidden} />
+                ) : (
+                  <KindEditor input={tab.input} />
+                )}
+              </EditorSurface>
+            ))}
+            {!active ? (
+              <EmptyEditor />
+            ) : (
+              !kept.includes(active) && <PaneContent paneId={paneId} tab={active} tabsVisible={!hidden} />
+            )}
+          </EditorDropHighlightProvider>
+          {dropZone && (
+            <div
+              className={clsx(styles.dropZone, styles[`drop-${dropZone}`])}
+              data-editor-drop-highlight
+              aria-hidden="true"
+            />
           )}
-          {dropZone && <div className={clsx(styles.dropZone, styles[`drop-${dropZone}`])} aria-hidden="true" />}
         </div>
         <GroupPanels paneId={paneId} tabId={active && isTextInput(active.input) ? active.id : null} />
       </div>
@@ -959,7 +967,7 @@ const PaneContent = memo(function PaneContent({
   );
 });
 
-/** Tabs of a pane kept mounted while hidden: the most recently used ones of `keepAlive` kinds. */
+/** Tabs kept mounted while hidden, including any wrapper that owns a view for the tab's lifetime. */
 const KEPT_TABS = 5;
 
 function keptTabs(
@@ -971,13 +979,14 @@ function keptTabs(
 ): Tab[] {
   const recent = mru
     .map((id) => tabs.find((t) => t.id === id))
-    .filter(
-      (t): t is Tab =>
-        !!t && (!!kinds.get(t.input.kind)?.keepAlive || !!wrapperForInput(wrappers, overrides, t.input)?.keepAlive),
-    )
+    .filter((t): t is Tab => {
+      if (!t) return false;
+      const keepAlive = wrapperForInput(wrappers, overrides, t.input)?.keepAlive;
+      return keepAlive !== "untilClosed" && (!!kinds.get(t.input.kind)?.keepAlive || keepAlive === true);
+    })
     .slice(0, KEPT_TABS);
   // In tab order, so switching tabs doesn't move their DOM (which would lose scroll offsets).
-  return tabs.filter((t) => recent.includes(t));
+  return tabs.filter((t) => recent.includes(t) || wrapperForInput(wrappers, overrides, t.input)?.keepAlive === "untilClosed");
 }
 
 /**

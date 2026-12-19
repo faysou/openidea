@@ -181,6 +181,10 @@ export const EditorShownProvider = PaneShownProvider;
 export const ToolWindowShownProvider = PaneShownProvider;
 export { usePaneShown };
 
+const EditorDropHighlight = createContext<EditorDropEdge | "center" | null>(null);
+export const EditorDropHighlightProvider = EditorDropHighlight.Provider;
+export const useEditorDropHighlight = () => useContext(EditorDropHighlight);
+
 const EditorTabId = createContext<string | null>(null);
 export const EditorTabIdProvider = EditorTabId.Provider;
 /** Unique `Tab.id` of the enclosing custom editor tab, or `null` outside an editor pane. */
@@ -444,7 +448,7 @@ export async function openFileExternally(path: string): Promise<boolean> {
  * view stays alive.
  */
 export interface TextEditorWrapperContribution {
-  keepAlive?: boolean;
+  keepAlive?: boolean | "untilClosed";
   id: string;
   /** Human-readable name shown in "Open With" when multiple wrappers or custom editors match a file. */
   title?: string;

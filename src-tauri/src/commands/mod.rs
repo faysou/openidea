@@ -20,6 +20,7 @@ pub mod fs;
 pub mod hotkeys;
 pub mod http;
 pub mod input_method;
+pub mod markdown_preview;
 pub mod notification;
 pub mod perf;
 pub mod plugin;
@@ -213,6 +214,7 @@ fn catalogue() -> (tauri_specta::Commands<tauri::Wry>, Vec<Command>) {
         desktop hotkeys;
         desktop http;
         desktop input_method;
+        desktop markdown_preview;
         desktop mobile;
         desktop notification;
         desktop perf;
