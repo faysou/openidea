@@ -20,14 +20,14 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
-import { EditorSelection, Text } from "@codemirror/state";
+import { Text } from "@codemirror/state";
 import { editorController, useTabErrors, useTabs } from "@/editor/core/controller";
 import { Direction, EditorView } from "@codemirror/view";
 import { call, commands, onIdeEvent, type ProjectInfo } from "@/platform/ipc";
 import { editorPrefs, useEditorPrefs } from "@/platform/editorSettings";
 import { executeAction } from "@/platform/actions";
 import {
-  markdownCommandSettings,
+  markdownCommandsEnabled,
   useMarkdownPreviewFontSize,
   useMarkdownPreviewLayout,
   useMarkdownSoftLineBreaks,
@@ -69,7 +69,7 @@ import { followMarkdownSource } from "./splitScroll";
 import {
   forwardDraftFocus,
   installMarkdownSourceScroll,
-  previewClickNavigation,
+  recordPreviewLine,
   scrollMarkdownSource,
   publishPreviewSelection,
   publishPreviewTop,
@@ -119,7 +119,8 @@ import { createPreviewImageLoader, imageUrl, isPlaceholder, placeholderUrl, type
 import { mediaBlobUrl, previewRoots, resolveDocsRootAssetPath } from "../previewMedia";
 import { usePreviewSourcePath } from "../usePreviewSourcePath";
 import { patchPreviewBlocks, hasPreviewBlocks, preparePreviewBlocks, needsPreviewPreparation } from "./previewBlocks";
-import { trackMarkdownCopy } from "./markdownCopy";
+import { reportPreviewCopy, trackMarkdownCopy } from "./markdownCopy";
+import { fenceLanguage, fenceLocation } from "./previewCommands";
 import { blocksOf } from "./previewGeometry";
 import { startPreviewHighlight } from "./previewHighlight";
 import { createPreviewCache } from "./previewCache";
@@ -185,10 +186,6 @@ function sideDockChanged(next: ReturnType<typeof useToolWindowLayout.getState>, 
   return (["left", "right"] as const).some((side) => docked(next, side) !== docked(prev, side));
 }
 
-function useMarkdownRunCommands() {
-  return useProject((s) => !!s.project?.trusted && markdownCommandSettings(s.settings).runCommands);
-}
-
 export function MarkdownEditor({
   path,
   tabId,
@@ -207,9 +204,7 @@ export function MarkdownEditor({
   const tabError = useTabErrors((s) => s[tabId]);
   const shown = usePaneShown();
   const [inline, setInline] = useState(false);
-  const runCommands = useMarkdownRunCommands();
-  const separate =
-    !draftView && !inline && !runCommands && actionsInTabs && supportsIsolatedMarkdownPreview() && !isVirtualUri(path);
+  const separate = !draftView && !inline && actionsInTabs && supportsIsolatedMarkdownPreview() && !isVirtualUri(path);
   const fallback = useMemo(() => () => setInline(true), []);
   const stacked = useMarkdownPreviewLayout() === "stacked";
   const sourcePath = usePreviewSourcePath(path, tabId, !draftView && shown && mode !== "editor");
@@ -463,7 +458,7 @@ function reusePreviewGraphics(content: HTMLElement, previous: HTMLElement) {
   return rendered;
 }
 
-function attachCodeCopy(pre: HTMLElement, source: string) {
+function attachCodeCopy(pre: HTMLElement, source: string, revision: { current: number | undefined }) {
   const parent = pre.parentElement;
   if (parent?.querySelector(`:scope > .${styles.codeCopy}`)) return;
   const button = document.createElement("button");
@@ -485,12 +480,13 @@ function attachCodeCopy(pre: HTMLElement, source: string) {
     const range = pre.ownerDocument.createRange();
     range.selectNodeContents(pre);
     const copy = renderedCopySource(pre, range);
-    const copied = globalThis.openideaMarkdownPreviewId
-      ? reportPreview({ type: "copy", text })
-      : writeClipboardText(text);
+    const copied =
+      revision.current !== undefined
+        ? reportPreviewCopy(text, copy, revision.current, false)
+        : writeClipboardText(text);
     void copied.then(
       () => {
-        noteCopySource(text, copy);
+        if (revision.current === undefined) noteCopySource(text, copy);
         clearTimeout(timer);
         setCopied(true);
         timer = setTimeout(() => setCopied(false), 1500);
@@ -518,7 +514,14 @@ function attachCodeCopy(pre: HTMLElement, source: string) {
 }
 
 /** Adds or removes the preview's ▶ button for one fence, next to Copy Code. */
-function syncCodeRun(pre: HTMLElement, source: string, language: string | null, path: string, allowed: boolean) {
+function syncCodeRun(
+  pre: HTMLElement,
+  source: string,
+  language: string | null,
+  path: string,
+  allowed: boolean,
+  nativeRevision?: number,
+) {
   const parent = pre.parentElement;
   if (!parent) return;
   parent.querySelector(`:scope > .${styles.codeRun}`)?.remove();
@@ -535,6 +538,14 @@ function syncCodeRun(pre: HTMLElement, source: string, language: string | null, 
     event.stopPropagation();
     // Below the button, so a menu also opens in place from the keyboard.
     const { left, bottom } = button.getBoundingClientRect();
+    if (nativeRevision !== undefined) {
+      const location = fenceLocation(pre);
+      if (location)
+        void reportPreview({ type: "runBlock", revision: nativeRevision, ...location, x: left, y: bottom }).catch(
+          () => {},
+        );
+      return;
+    }
     void executeAction("run.markdownBlock", { language, source, path, x: left, y: bottom });
   });
   parent.append(button);
@@ -774,6 +785,8 @@ export function MarkdownPreview({
   draftView,
   mdx = isMdxPath(filePath),
   nativeMdxMedia = false,
+  nativeRevision,
+  nativeRunCommands,
   findRequest,
   onContentReady,
   onSettled,
@@ -787,6 +800,8 @@ export function MarkdownPreview({
   draftView?: EditorView;
   mdx?: boolean;
   nativeMdxMedia?: boolean;
+  nativeRevision?: number;
+  nativeRunCommands?: boolean;
   findRequest?: number;
   onContentReady?: (text: Text) => void;
   onSettled?: (text: Text, preview: HTMLElement) => void;
@@ -795,7 +810,8 @@ export function MarkdownPreview({
   const shown = usePaneShown();
   const setPreviewHighlight = usePreviewHighlights();
   const project = useProject((s) => s.project);
-  const runCommands = useMarkdownRunCommands();
+  const localRunCommands = useProject(markdownCommandsEnabled);
+  const runCommands = nativeRunCommands ?? localRunCommands;
   const allowedRoots = useMemo(() => previewRoots(project, path), [path, project]);
   const liveText = useLiveMarkdown((s) => s[path]?.text);
   const edit = useLiveMarkdown((s) => s[path]?.edit ?? null);
@@ -845,13 +861,24 @@ export function MarkdownPreview({
   const prepared = useRef<{ markup: MarkdownMarkup; content: HTMLElement } | null>(null);
   const { source: renderedSource, breaks: renderedBreaks } = rendered;
   const markup = rendered.ready ? rendered.markup : EMPTY_PREVIEW_MARKUP;
+  const revision = useRef(nativeRevision);
+  useLayoutEffect(() => {
+    revision.current = nativeRevision;
+  }, [nativeRevision]);
   useLayoutEffect(() => {
     const root = ref.current;
     if (!root || draftView || overrideSource) return;
-    return trackMarkdownCopy(root, path, () =>
-      rendered.ready && slot?.live?.state.doc === renderedSource ? renderedSource : undefined,
+    return trackMarkdownCopy(
+      root,
+      path,
+      () => {
+        const current = nativeRevision === undefined ? slot?.live?.state.doc : useLiveMarkdown.getState()[path]?.text;
+        return rendered.ready && current === renderedSource ? renderedSource : undefined;
+      },
+      undefined,
+      nativeRevision,
     );
-  }, [path, renderedSource, rendered.ready, slot, draftView, overrideSource]);
+  }, [path, renderedSource, rendered.ready, slot, draftView, overrideSource, nativeRevision]);
   const worker = useRef<ReturnType<typeof createPreviewWorker> | null>(null);
   useEffect(
     () => () => {
@@ -1003,10 +1030,8 @@ export function MarkdownPreview({
           const pre = code.parentElement!;
           if (!isRenderedFence(pre)) return;
           const source = (code.textContent ?? "").replace(/\n+$/, "");
-          attachCodeCopy(pre, source);
-          const language =
-            [...code.classList].find((name) => name.startsWith("language-"))?.slice("language-".length) ?? null;
-          syncCodeRun(pre, source, language, path, runCommands);
+          attachCodeCopy(pre, source, revision);
+          syncCodeRun(pre, source, fenceLanguage(code), path, runCommands, nativeRevision);
         });
         if (content.parentElement !== root) root.replaceChildren(content);
       }
@@ -1065,6 +1090,7 @@ export function MarkdownPreview({
     path,
     filePath,
     runCommands,
+    nativeRevision,
   ]);
 
   const { handleRef: tableColHandleRef, handleProps: tableColHandleProps } = useTableColumnResize(
@@ -1505,6 +1531,10 @@ export function MarkdownPreview({
       (line) => (line <= 0 ? 0 : previewOffsetForLine(blocks.current, line, root.scrollHeight, sourceOffsets)),
       (offset) => previewPositionAtOffset(blocks.current, offset, root.scrollHeight, sourceOffsets),
       (line, atEnd) => {
+        if (revision.current !== undefined) {
+          void reportPreview({ type: "sourceScroll", revision: revision.current, line, atEnd }).catch(() => {});
+          return;
+        }
         const view = sourceViewOf(path, tabId, draftView);
         if (view) scrollMarkdownSource(view, line, atEnd);
       },
@@ -1875,21 +1905,26 @@ export function MarkdownPreview({
       setPreviewHighlight(FIND_HIGHLIGHT, root, current ? ranges.filter((r) => r !== current) : ranges);
       setPreviewHighlight(FIND_CURRENT_HIGHLIGHT, root, current ? [current] : []);
     };
+    const publishSelection = (text: string) => {
+      if (nativeRevision !== undefined && (useLiveMarkdown.getState()[path]?.previewSelection ?? "") !== text)
+        void reportPreview({ type: "selection", revision: nativeRevision, text }).catch(() => {});
+      publishPreviewSelection(path, text);
+    };
     let editorSelectionShown = false;
     const applySelection = () => {
       editorSelectionShown = false;
       if (!highlightSelection) {
-        publishPreviewSelection(path, "");
+        publishSelection("");
         setPreviewHighlight(SELECTION_MATCH_HIGHLIGHT, root, []);
         return;
       }
       const domSel = previewSelectionOf(root);
       if (domSel) {
-        publishPreviewSelection(path, domSel.text);
+        publishSelection(domSel.text);
         setPreviewHighlight(SELECTION_MATCH_HIGHLIGHT, root, selectionMatchesInNode(root, domSel.text, domSel.range));
         return;
       }
-      publishPreviewSelection(path, "");
+      publishSelection("");
       if (editorSelection) {
         setPreviewHighlight(SELECTION_MATCH_HIGHLIGHT, root, selectionMatchesInNode(root, editorSelection, null));
         editorSelectionShown = true;
@@ -1923,7 +1958,18 @@ export function MarkdownPreview({
       document.removeEventListener("selectionchange", onSelectionChange);
       root.removeEventListener("toggle", applyAll, true);
     };
-  }, [markup, path, shown, sync, find, editorSelection, highlightSelection, setPreviewHighlight, awaitingPresentation]);
+  }, [
+    markup,
+    path,
+    shown,
+    sync,
+    find,
+    editorSelection,
+    highlightSelection,
+    setPreviewHighlight,
+    awaitingPresentation,
+    nativeRevision,
+  ]);
 
   useEffect(() => {
     const root = ref.current;
@@ -2036,19 +2082,18 @@ export function MarkdownPreview({
     });
   };
 
-  const recordPreviewLine = (line: number, userEvent: "select.pointer" | "select.reveal", revealEditor: boolean) => {
+  const recordLine = (line: number, userEvent: "select.pointer" | "select.reveal") => {
+    if (nativeRevision !== undefined) {
+      void reportPreview({
+        type: "sourceClick",
+        revision: nativeRevision,
+        line,
+        reveal: userEvent === "select.reveal",
+      }).catch(() => {});
+      return;
+    }
     const view = sourceViewOf(path, tabId, draftView);
-    if (!view) return false;
-    const targetLine = Math.max(0, Math.min(view.state.doc.lines - 1, Math.floor(line)));
-    const pos = view.state.doc.line(targetLine + 1).from;
-    if (!sync) setShownLine(path, targetLine);
-    view.dispatch({
-      selection: EditorSelection.cursor(pos),
-      ...(sync && revealEditor ? { effects: EditorView.scrollIntoView(pos, { y: "center" }) } : {}),
-      userEvent,
-      annotations: previewClickNavigation.of(true),
-    });
-    return true;
+    if (view) recordPreviewLine(view, path, line, sync, userEvent);
   };
 
   const onClick = (e: MouseEvent) => {
@@ -2078,7 +2123,7 @@ export function MarkdownPreview({
       )
         return;
       const clickedLine = previewLineAtClick(root, blocks.current, el, e.clientY, renderedSource.lines);
-      if (clickedLine !== null) recordPreviewLine(clickedLine, "select.pointer", true);
+      if (clickedLine !== null) recordLine(clickedLine, "select.pointer");
       return;
     }
     e.preventDefault();
@@ -2092,7 +2137,7 @@ export function MarkdownPreview({
       const anchor =
         root.querySelector<HTMLElement>(`[id="${CSS.escape(id)}"]`) ??
         root.querySelector<HTMLElement>(`[id="${CSS.escape(ANCHOR_PREFIX + slugify(id))}"]`);
-      if (originLine !== null) recordPreviewLine(originLine, "select.pointer", false);
+      if (originLine !== null) recordLine(originLine, "select.pointer");
       anchor?.scrollIntoView();
       if (!sync) {
         scrolledTo.current = root.scrollTop;
@@ -2103,7 +2148,7 @@ export function MarkdownPreview({
           ? previewLineAtClick(root, blocks.current, anchor, anchor.getBoundingClientRect().top, renderedSource.lines)
           : null) ?? headingLine(renderedSource.toString(), id);
       if (destLine !== null) {
-        recordPreviewLine(destLine, "select.reveal", true);
+        recordLine(destLine, "select.reveal");
         if (!sync) cancelPulse.current = pulsePreviewLine(root, destLine, styles.navPulse ?? "");
       }
       if (anchor) {
@@ -2116,12 +2161,13 @@ export function MarkdownPreview({
     if (target.kind === "anchor") scrollTo(target.id);
     else if (target.kind === "file" && target.path === filePath && target.anchor) scrollTo(target.anchor);
     else if (onSettled) {
+      if (target.kind === "file" && originLine !== null) recordLine(originLine, "select.pointer");
       const docsHref = mdx && rawHref.trim().startsWith("/") ? rawHref : undefined;
       void reportPreview({ type: "navigate", target, docsHref }).catch(() => {});
     } else {
       if (target.kind === "file" && originLine !== null) {
         if (sync && slot) editorController().recordClickedLine(slot, originLine);
-        else recordPreviewLine(originLine, "select.pointer", false);
+        else recordLine(originLine, "select.pointer");
       }
       const docsLink =
         mdx && rawHref.trim().startsWith("/") ? { filePath, href: rawHref, roots: allowedRoots } : undefined;

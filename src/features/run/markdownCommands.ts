@@ -9,7 +9,7 @@ import type { SyntaxNode, Tree } from "@lezer/common";
 import type { EditorDocContext } from "@/editor/api";
 import { executeAction } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
-import { markdownCommandSettings } from "@/platform/languageSettings";
+import { markdownCommandSettings, markdownCommandsEnabled } from "@/platform/languageSettings";
 import { runnableCommands, trimPrompt } from "@/platform/markdownCommands";
 import { useProject } from "@/platform/project";
 import type { MenuItem } from "@/ui";
@@ -118,6 +118,7 @@ function directories(path: string): { project: string; file: string } | string |
 }
 
 function runBlock(lines: string[], cwd: string) {
+  if (!markdownCommandsEnabled(useProject.getState())) return;
   void executeAction("terminal.runLines", { lines, cwd });
 }
 
@@ -143,8 +144,7 @@ export async function commandMenuItems(entry: ScriptEntry, path: string): Promis
 }
 
 export function markdownCommandGutter(ctx: EditorDocContext): Extension {
-  const { project, settings } = useProject.getState();
-  if (!project?.trusted || !markdownCommandSettings(settings).runCommands) return [];
+  if (!markdownCommandsEnabled(useProject.getState())) return [];
   return entryGutter(
     ctx,
     /\.(md|markdown)$/i,

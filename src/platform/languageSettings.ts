@@ -768,6 +768,10 @@ export function markdownCommandSettings(
   return { runCommands: markdown.runCommands, commandDirectory: markdown.commandDirectory };
 }
 
+export function markdownCommandsEnabled({ project, settings }: ReturnType<typeof useProject.getState>): boolean {
+  return !!project?.trusted && markdownCommandSettings(settings).runCommands;
+}
+
 /** Reactive `markdownPreviewFontSize` of the open project. */
 export function useMarkdownPreviewFontSize(): number {
   return useProject((s) => markdownPreviewFontSize(s.settings));

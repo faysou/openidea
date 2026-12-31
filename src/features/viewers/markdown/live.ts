@@ -3,11 +3,11 @@
  * files publishes the text, scroll position, and caret moves per path.
  * Preview Only follows navigation in the hidden editor.
  */
-import { Annotation, StateEffect, Text, type EditorState } from "@codemirror/state";
+import { Annotation, EditorSelection, StateEffect, Text, type EditorState } from "@codemirror/state";
 import { Decoration, Direction, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { SearchCursor, getSearchQuery } from "@codemirror/search";
 import { create } from "zustand";
-import { onEditorEvent, registerEditorContribution, useEditorRegistry } from "@/editor/api";
+import { onEditorEvent, registerEditorContribution, setShownLine, useEditorRegistry } from "@/editor/api";
 import { MAX_COUNT, findExcluded, findOpen, findScope } from "@/editor/core/cm/find";
 import { openFilePaths, useTabs } from "@/editor/core/controller";
 import { isNavigation } from "@/editor/core/model/navHistory";
@@ -283,6 +283,24 @@ export function installMarkdownSourceScroll(root: HTMLElement): () => void {
   };
   root.addEventListener("wheel", onWheel, { passive: false });
   return () => root.removeEventListener("wheel", onWheel);
+}
+
+export function recordPreviewLine(
+  view: EditorView,
+  path: string,
+  line: number,
+  sync: boolean,
+  userEvent: "select.pointer" | "select.reveal",
+) {
+  const targetLine = Math.max(0, Math.min(view.state.doc.lines - 1, Math.floor(line)));
+  const pos = view.state.doc.line(targetLine + 1).from;
+  if (!sync) setShownLine(path, targetLine);
+  view.dispatch({
+    selection: EditorSelection.cursor(pos),
+    ...(sync && userEvent === "select.reveal" ? { effects: EditorView.scrollIntoView(pos, { y: "center" }) } : {}),
+    userEvent,
+    annotations: previewClickNavigation.of(true),
+  });
 }
 
 /** Scrolls the split source to `line` (0-based, with the progress through it) or to its end, following the preview. */

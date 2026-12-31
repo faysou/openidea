@@ -66,6 +66,7 @@ export function bootMarkdownPreview(): void {
   let liveText = Text.empty;
   let mdxRefresh = 0;
   let revision = 0;
+  let runCommands = false;
   let findRequest = 0;
   let sync = false;
   let needsContent = true;
@@ -173,6 +174,10 @@ export function bootMarkdownPreview(): void {
       Object.assign(html.dataset, update.dataset);
       html.style.cssText = update.style;
       useProject.setState({ settings: update.settings });
+      if (runCommands !== update.runCommands) {
+        runCommands = update.runCommands;
+        if (path) renderPreview(path);
+      }
       const settings = update.settings;
       applyKeymapSettings(settings?.keymap, settings?.keymapOverrides, settings?.customKeymaps);
       return;
@@ -253,6 +258,8 @@ export function bootMarkdownPreview(): void {
                   awaitingPresentation={awaitingPresentation}
                   mdx={staticMdx !== undefined}
                   nativeMdxMedia={mdxTrusted}
+                  nativeRevision={revision}
+                  nativeRunCommands={runCommands}
                   findRequest={findRequest}
                   overrideSource={staticMdx}
                   onContentReady={onContentReady}

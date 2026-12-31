@@ -1,10 +1,16 @@
 import { Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { _addEditor, _removeEditor, type TextEditorHandle } from "@/editor/api";
+import { copySourceOf } from "@/platform/clipboardSource";
+import * as markdownLive from "./live";
 import { Menu as NativeMenu, type CheckMenuItemOptions, type SubmenuOptions } from "@tauri-apps/api/menu";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { writeClipboardText } from "@/platform/clipboard";
 import { registerAction } from "@/platform/actions";
 import { useKeymap } from "@/platform/keymap";
+import { useProject } from "@/platform/project";
+import { PaneShownProvider } from "@/ui/paneShown";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invokeLocal } from "@/platform/tauriCore";
 import { EditorDropHighlightProvider } from "@/workbench/contributions";
@@ -15,7 +21,10 @@ import type { MarkdownPreviewRequest } from "@/bindings";
 import { IsolatedMarkdownPreview } from "./IsolatedMarkdownPreview";
 import { answerIsolatedMdx } from "./isolatedMdx";
 import { publishPreviewTop, useLiveMarkdown } from "./live";
+import * as isolated from "./isolatedPreview";
 import { installPreviewModifierShortcuts, type PreviewUpdate } from "./isolatedPreview";
+import { MarkdownEditor } from "./MarkdownEditor";
+import { useMarkdownModes } from "./modes";
 
 vi.mock("@tauri-apps/api/menu", () => ({ Menu: { new: vi.fn() } }));
 vi.mock("@tauri-apps/api/window", async (original) => ({
@@ -606,7 +615,7 @@ it("accepts interactions during an update and advances the queue only for its ma
   act(() => {
     report(id, { type: "ready" });
     change("second");
-    report(id, { type: "copy", text: "Visible selection" });
+    report(id, { type: "copy", text: "Visible selection", revision: 1, selection: false });
     report(id, { type: "settled", revision: 0, fences: [] });
   });
   expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith("Visible selection");
@@ -617,6 +626,188 @@ it("accepts interactions during an update and advances the queue only for its ma
     { revision: 1, path: filePath, text: "first" },
     { revision: 2, path: filePath, text: "second" },
   ]);
+});
+
+it("maps selection and code copies to the current file and rejects stale or invalid ranges", async () => {
+  const path = "/project/guide.md";
+  publishPreviewTop(path, 0);
+  useLiveMarkdown.setState((state) => ({ [path]: { ...state[path]!, text: Text.of(["one", "two", "three"]) } }));
+  render(<IsolatedMarkdownPreview tabId="copy" path={path} sync={false} shown onFailure={vi.fn()} />);
+  const id = (vi.mocked(invokeLocal).mock.calls[0]![1] as { id: string }).id;
+  const report = globalThis.openideaMarkdownPreviewReport!;
+  const copy = { type: "copy", revision: 1, selection: true, text: "two\nthree", from: 2, to: 3 } as const;
+  const source = { kind: "file", path, from: 2, to: 3 };
+  act(() => {
+    report(id, { type: "ready" });
+    report(id, { type: "settled", revision: 1, fences: [] });
+    report(id, copy);
+  });
+  expect(copySourceOf("two\n\nthree")).toEqual(source);
+  expect(writeClipboardText).not.toHaveBeenCalled();
+  for (const invalid of [{ revision: 0 }, { from: 0 }, { to: 4 }, { from: 3 }]) {
+    report(id, { ...copy, ...invalid });
+    expect(copySourceOf(copy.text)).toBeNull();
+  }
+  await act(async () => report(id, { ...copy, selection: false }));
+  expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith(copy.text);
+  expect(copySourceOf(copy.text)).toEqual(source);
+});
+
+it("sends gestures to the matching source tab and ignores stale or hidden previews", () => {
+  const path = "/project/guide.md";
+  const editor = new EditorView({ doc: "one\ntwo\nthree" });
+  const scroll = vi.spyOn(markdownLive, "scrollMarkdownSource").mockImplementation(() => {});
+  const handle: TextEditorHandle = {
+    view: editor,
+    tabId: "guide",
+    ctx: { doc: 1, path, language: "markdown", uiMode: null, readOnly: false },
+  };
+  _addEditor(handle);
+  const preview = (sync: boolean, shown = true) => (
+    <IsolatedMarkdownPreview tabId="guide" path={path} sync={sync} shown={shown} onFailure={vi.fn()} />
+  );
+  try {
+    publishPreviewTop(path, 0);
+    useLiveMarkdown.setState((state) => ({ [path]: { ...state[path]!, text: editor.state.doc } }));
+    const view = render(preview(true));
+    const id = (vi.mocked(invokeLocal).mock.calls[0]![1] as { id: string }).id;
+    const report = globalThis.openideaMarkdownPreviewReport!;
+    const gesture = { type: "sourceScroll", revision: 1, line: 1.5, atEnd: false } as const;
+    act(() => {
+      report(id, { type: "ready" });
+      report(id, { type: "settled", revision: 1, fences: [] });
+      report(id, gesture);
+      report(id, { ...gesture, revision: 0 });
+      report(id, { type: "selection", revision: 1, text: "two" });
+    });
+    expect(useLiveMarkdown.getState()[path]?.previewSelection).toBe("two");
+    view.rerender(preview(false));
+    act(() => {
+      report(id, gesture);
+      report(id, { type: "sourceClick", revision: 1, line: 2, reveal: false });
+    });
+    expect(editor.state.selection.main.head).toBe(8);
+    view.rerender(preview(true, false));
+    report(id, gesture);
+    expect(scroll).toHaveBeenCalledExactlyOnceWith(editor, 1.5, false);
+  } finally {
+    _removeEditor(handle);
+    editor.destroy();
+  }
+});
+
+it("resolves a run request from the current document only while the preview is visible and allowed", async () => {
+  const project = useProject.getState();
+  const path = "/project/docs/README.md";
+  const run = vi.fn();
+  const dispose = registerAction({ id: "run.markdownBlock", title: "Run Markdown Code Block", run });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 20, 300, 500));
+  const preview = (shown: boolean) => (
+    <IsolatedMarkdownPreview tabId="commands" path={path} sync={false} shown={shown} onFailure={vi.fn()} />
+  );
+  try {
+    useProject.setState({
+      project: { root: "/project", name: "project", settings: {}, trusted: true, isGit: false },
+      settings: null,
+    });
+    publishPreviewTop(path, 0);
+    const text = Text.of(["# Setup", "> ```sh", "> echo first", "> ```", ">", "> ```bash", "> $ echo second", "> ```"]);
+    useLiveMarkdown.setState((state) => ({ [path]: { ...state[path]!, text } }));
+    const view = render(preview(true));
+    const id = (vi.mocked(invokeLocal).mock.calls[0]![1] as { id: string }).id;
+    const report = globalThis.openideaMarkdownPreviewReport!;
+    const request = { type: "runBlock", revision: 1, line: 1, index: 1, x: 12, y: 30 } as const;
+    act(() => {
+      report(id, { type: "ready" });
+      report(id, { type: "settled", revision: 1, fences: [] });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    const forged = { ...request, path: "/other.md", source: "wrong" };
+    await act(async () => report(id, forged));
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        arg: { path, language: "bash", source: "$ echo second", x: 22, y: 50, confirm: true },
+      }),
+    );
+    run.mockClear();
+    await act(async () => {
+      report(id, { ...request, revision: 0 });
+      report(id, { ...request, index: 2 });
+      report(id, { ...request, line: 0 });
+    });
+    view.rerender(preview(false));
+    await act(async () => report(id, request));
+    view.rerender(preview(true));
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    useProject.setState({ project: { ...useProject.getState().project!, trusted: false } });
+    await act(async () => report(id, request));
+    useProject.setState({
+      project: { ...useProject.getState().project!, trusted: true },
+      settings: { languages: { markdown: { runCommands: false } } } as never,
+    });
+    await act(async () => report(id, request));
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    dispose();
+    cleanup();
+    useProject.setState(project, true);
+  }
+});
+
+it("reuses rendered tabs in a trusted project with default Markdown command detection", async () => {
+  vi.spyOn(isolated, "supportsIsolatedMarkdownPreview").mockReturnValue(true);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 20, 300, 500));
+  const project = useProject.getState();
+  const modes = useMarkdownModes.getState();
+  const paths = ["/project/first.md", "/project/second.md"];
+  const tabs = (active: string) =>
+    paths.map((path) => (
+      <PaneShownProvider key={path} value={path === active}>
+        <MarkdownEditor tabId={path} path={path} actionsInTabs>
+          <div />
+        </MarkdownEditor>
+      </PaneShownProvider>
+    ));
+  const requests = () =>
+    vi.mocked(invokeLocal).mock.calls.map(([, args]) => args as { id: string; request: MarkdownPreviewRequest });
+  try {
+    useProject.setState({
+      project: { root: "/project", name: "project", settings: {}, trusted: true, isGit: false },
+      settings: null,
+    });
+    useMarkdownModes.setState({ byTab: { [paths[0]!]: "preview", [paths[1]!]: "preview" } });
+    for (const path of paths) publishPreviewTop(path, 0);
+    const view = render(tabs(paths[0]!));
+    const show = async (path: string) => {
+      view.rerender(tabs(path));
+      const opened = requests().filter(({ request }) => request.type === "open");
+      expect(opened).toHaveLength(1);
+      const id = opened[0]!.id;
+      act(() => {
+        const report = globalThis.openideaMarkdownPreviewReport!;
+        report(id, { type: "ready" });
+        report(id, { type: "contentReady", revision: 1 });
+        report(id, { type: "settled", revision: 1, fences: [] });
+      });
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      vi.mocked(invokeLocal).mockClear();
+      return id;
+    };
+    const first = await show(paths[0]!);
+    expect(await show(paths[1]!)).not.toBe(first);
+    view.rerender(tabs(paths[0]!));
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    expect(
+      requests()
+        .filter(({ request }) => request.type === "place")
+        .map(({ id }) => id),
+    ).toEqual([first]);
+    expect(requests().filter(({ request }) => ["open", "close", "update"].includes(request.type))).toEqual([]);
+  } finally {
+    cleanup();
+    useProject.setState(project, true);
+    useMarkdownModes.setState(modes, true);
+  }
 });
 
 it("retains both WebViews and their in-flight renders across a split and closes them with the tabs", async () => {
@@ -677,6 +868,7 @@ it("retains both WebViews and their in-flight renders across a split and closes 
 it("updates scroll sync without reopening the WebView or resending the document", () => {
   const path = "/project/paper.md";
   publishPreviewTop(path, 42);
+  useLiveMarkdown.setState((state) => ({ [path]: { ...state[path]!, navSeq: 3, scrollFromPreview: true } }));
   const onFailure = vi.fn();
   const preview = (sync: boolean) => (
     <IsolatedMarkdownPreview tabId="paper" path={path} sync={sync} shown onFailure={onFailure} />
@@ -709,9 +901,11 @@ it("updates scroll sync without reopening the WebView or resending the document"
           topLine: 0,
           sourceAtEnd: false,
           scrollSeq: 0,
+          scrollFromPreview: true,
           fontZoom: 0,
           caretLine: 0,
           caretSeq: 0,
+          navSeq: 3,
           previewTop: 42,
           previewAnchor: null,
         },

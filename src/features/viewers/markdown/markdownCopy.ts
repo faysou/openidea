@@ -4,6 +4,7 @@ import { noteCopySource, type CopySource } from "@/platform/clipboardSource";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { registerRenderedCopySource } from "@/ui/selectableText";
 import { collectRuns } from "./highlight";
+import { reportPreview } from "./isolatedPreview";
 import type { MarkdownBlockLineRange } from "./richEditor/markdownCodec";
 
 type Rich = { editor: Editor; lines: { current: MarkdownBlockLineRange[] } };
@@ -125,8 +126,19 @@ function cellRange({ view, state }: Editor) {
   return range;
 }
 
+export function reportPreviewCopy(text: string, source: CopySource | null, revision: number, selection: boolean) {
+  const range = source?.kind === "file" ? { from: source.from, to: source.to } : {};
+  return reportPreview({ type: "copy", text, revision, selection, ...range });
+}
+
 /** Notes the source lines of text copied from rendered Markdown. Unknown or single lines have no source. */
-export function trackMarkdownCopy(root: HTMLElement, path: string, current: () => Source | undefined, rich?: Rich) {
+export function trackMarkdownCopy(
+  root: HTMLElement,
+  path: string,
+  current: () => Source | undefined,
+  rich?: Rich,
+  nativeRevision?: number,
+) {
   if (!path || isVirtualUri(path)) return;
   const read = (range: Range): CopySource | null => {
     const source = current();
@@ -147,7 +159,9 @@ export function trackMarkdownCopy(root: HTMLElement, path: string, current: () =
         : selection.getRangeAt(0);
     // ProseMirror has written its own separators between blocks by now.
     const text = event.clipboardData?.getData("text/plain") || selection.toString();
-    noteCopySource(text, read(range), true);
+    const source = read(range);
+    if (nativeRevision !== undefined) void reportPreviewCopy(text, source, nativeRevision, true).catch(() => {});
+    else noteCopySource(text, source, true);
   };
   root.addEventListener("copy", copied);
   return () => {

@@ -19,9 +19,11 @@ export type PreviewPosition = Pick<
   LiveMarkdown,
   | "topLine"
   | "scrollSeq"
+  | "scrollFromPreview"
   | "sourceAtEnd"
   | "caretLine"
   | "caretSeq"
+  | "navSeq"
   | "find"
   | "editorSelection"
   | "fontZoom"
@@ -49,7 +51,13 @@ export type PreviewUpdate =
   | { type: "mdxResult"; request: number; reply: MdxReply }
   | { type: "mdxRefresh" }
   | { type: "image"; request: number; data: string | null }
-  | { type: "theme"; dataset: Record<string, string | undefined>; style: string; settings: Settings | null };
+  | {
+      type: "theme";
+      dataset: Record<string, string | undefined>;
+      style: string;
+      settings: Settings | null;
+      runCommands: boolean;
+    };
 
 export type PreviewReport =
   | { type: "ready" }
@@ -67,7 +75,11 @@ export type PreviewReport =
   | { type: "shownLine"; line: number | null }
   | { type: "zoom"; delta: number }
   | { type: "image"; request: number; path: string; docsSrc?: string }
-  | { type: "copy"; text: string }
+  | { type: "copy"; text: string; revision: number; selection: boolean; from?: number; to?: number }
+  | { type: "sourceScroll"; revision: number; line: number; atEnd: boolean }
+  | { type: "sourceClick"; revision: number; line: number; reveal: boolean }
+  | { type: "selection"; revision: number; text: string }
+  | { type: "runBlock"; revision: number; line: number; index: number; x: number; y: number }
   | { type: "saveDiagram"; png: string };
 
 declare global {
@@ -200,9 +212,11 @@ export function previewPosition(state: LiveMarkdown): PreviewPosition {
   const {
     topLine,
     scrollSeq,
+    scrollFromPreview,
     sourceAtEnd,
     caretLine,
     caretSeq,
+    navSeq,
     find,
     editorSelection,
     fontZoom,
@@ -212,9 +226,11 @@ export function previewPosition(state: LiveMarkdown): PreviewPosition {
   return {
     topLine,
     scrollSeq,
+    scrollFromPreview,
     sourceAtEnd,
     caretLine,
     caretSeq,
+    navSeq,
     find,
     editorSelection,
     fontZoom,

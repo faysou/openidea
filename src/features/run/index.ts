@@ -9,6 +9,7 @@ import { useBuildModel } from "@/platform/buildModel";
 import { getContext, setContext, useContextKeys } from "@/platform/context";
 import { call, commands, onIdeEvent, type RunConfig } from "@/platform/ipc";
 import { projectFolder, useProject } from "@/platform/project";
+import { markdownCommandsEnabled } from "@/platform/languageSettings";
 import { watchSavesForAutoRerun } from "./autoRerun";
 import { parseRemoteLocation, projectLocation } from "@/platform/remote";
 import { isSameOrInside } from "@/platform/paths";
@@ -893,22 +894,27 @@ export function activate(): () => void {
         hidden: true,
         run: async ({ arg }) => {
           if (!arg || typeof arg !== "object") return;
-          const { language, source, path, x, y } = arg as {
+          const { language, source, path, x, y, confirm } = arg as {
+            confirm?: boolean;
             language?: string | null;
             source?: string;
             path?: string;
             x?: number;
             y?: number;
           };
-          if (!path || typeof source !== "string") return;
+          if (!path || typeof source !== "string" || !markdownCommandsEnabled(useProject.getState())) return;
           const commands = previewBlockCommands(typeof language === "string" ? language : null, source);
           if (!commands.length) return;
           const entry: CommandEntry = { kind: "block", name: "preview", line: 0, lines: commands };
           const items = await commandMenuItems(entry, path);
           const first = items.length === 1 ? items[0] : undefined;
-          if (first && "run" in first) first.run?.();
-          else if (items.length > 1)
-            showContextMenu({ clientX: typeof x === "number" ? x : 0, clientY: typeof y === "number" ? y : 0 }, items);
+          if (!confirm && first && "run" in first) first.run?.();
+          else if (items.length)
+            showContextMenu(
+              { clientX: typeof x === "number" ? x : 0, clientY: typeof y === "number" ? y : 0 },
+              items,
+              confirm ? { title: commands.join("\n"), verbatimTitle: true } : undefined,
+            );
         },
       },
       {

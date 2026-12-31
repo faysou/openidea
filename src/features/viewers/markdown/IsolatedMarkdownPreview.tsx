@@ -1,23 +1,35 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { writeClipboardText } from "@/platform/clipboard";
+import { noteCopySource, type CopySource } from "@/platform/clipboardSource";
 import { useContextKeys } from "@/platform/context";
 import { executeActionFrom } from "@/platform/actions";
 import { onIdeEvent } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
 import { forwardedModifierAction, isFindStroke, registerKeyClaim } from "@/platform/keymap";
 import { dirname, useProject } from "@/platform/project";
+import { markdownCommandsEnabled } from "@/platform/languageSettings";
 import { isSameOrInside } from "@/platform/paths";
 import { imageUrl } from "../previewImages";
 import { invalidateMediaCache, previewRoots, resolveDocsRootAssetPath } from "../previewMedia";
 import { subscribeTheme } from "@/platform/themeWatch";
-import { setShownLine } from "@/editor/api";
+import { editorsFor, setShownLine } from "@/editor/api";
+import { editorController } from "@/editor/core/controller";
 import { useEditorDropHighlight } from "@/workbench/contributions";
 import { Spinner } from "@/ui";
 import { navigatePreviewLink } from "./previewLinks";
 import { ownsPreviewPane } from "./PreviewFind";
 import { answerIsolatedMdx } from "./isolatedMdx";
-import { publishPreviewTop, stepMarkdownPreviewFontZoom, useLiveMarkdown } from "./live";
+import { analyzeAndPreprocessMdx } from "./mdxStatic";
+import { commandAt } from "./previewCommands";
+import {
+  publishPreviewSelection,
+  publishPreviewTop,
+  recordPreviewLine,
+  scrollMarkdownSource,
+  stepMarkdownPreviewFontZoom,
+  useLiveMarkdown,
+} from "./live";
 import {
   hasPreview,
   openPreview,
@@ -255,6 +267,7 @@ export function IsolatedMarkdownPreview({
         dataset: { ...root.dataset },
         style: root.style.cssText,
         settings: useProject.getState().settings,
+        runCommands: markdownCommandsEnabled(useProject.getState()),
       });
     };
     const send = () => {
@@ -327,6 +340,18 @@ export function IsolatedMarkdownPreview({
         surface.lastEdit = state.editedAt;
       }
       send();
+    };
+    const currentDocument = (revision: number) => {
+      const sent = surface.sent;
+      return live &&
+        visibleTab.current &&
+        surface.presented &&
+        !surface.waiting &&
+        !liveMode.current &&
+        sent?.revision === revision &&
+        sent?.text === useLiveMarkdown.getState()[path]?.text
+        ? sent
+        : undefined;
     };
     const receive = (report: PreviewReport) => {
       if (!live) return;
@@ -434,9 +459,88 @@ export function IsolatedMarkdownPreview({
         case "zoom":
           stepMarkdownPreviewFontZoom(path, element, report.delta);
           break;
-        case "copy":
-          void writeClipboardText(report.text).catch(() => {});
+        case "selection":
+          if (currentDocument(report.revision) && typeof report.text === "string")
+            publishPreviewSelection(path, report.text);
           break;
+        case "sourceClick":
+        case "sourceScroll": {
+          const sent = currentDocument(report.revision);
+          const { line } = report;
+          if (!sent || !Number.isFinite(line) || line < 0 || line >= sent.text.lines) break;
+          const slot = editorController().slotFor(tabId);
+          const view = slot?.live ?? editorsFor(path).find((editor) => editor.tabId === tabId)?.view;
+          if (!view || view.state.doc !== sent.text) break;
+          if (report.type === "sourceScroll") {
+            if (syncScroll.current) scrollMarkdownSource(view, line, report.atEnd === true);
+          } else if (syncScroll.current && !report.reveal && slot) {
+            editorController().recordClickedLine(slot, line);
+          } else {
+            recordPreviewLine(view, path, line, syncScroll.current, report.reveal ? "select.reveal" : "select.pointer");
+          }
+          break;
+        }
+        case "copy": {
+          const { text, from, to, selection } = report;
+          if (typeof text !== "string" || !visibleTab.current) break;
+          const sent = currentDocument(report.revision);
+          const source: CopySource | null =
+            sent &&
+            !mdx &&
+            from !== undefined &&
+            to !== undefined &&
+            Number.isSafeInteger(from) &&
+            Number.isSafeInteger(to) &&
+            from > 0 &&
+            from < to &&
+            to <= sent.text.lines
+              ? { kind: "file", path: filePath, from, to }
+              : null;
+          if (selection) noteCopySource(text, source, true);
+          else
+            void writeClipboardText(text)
+              .then(() => noteCopySource(text, source))
+              .catch(() => {});
+          break;
+        }
+        case "runBlock": {
+          const sent = surface.sent;
+          const current = () =>
+            placed &&
+            !useContextKeys.getState().popupOpen &&
+            currentDocument(report.revision) === sent &&
+            markdownCommandsEnabled(useProject.getState());
+          if (!sent || !current()) break;
+          const { line, index, x, y } = report;
+          if (
+            !Number.isSafeInteger(line) ||
+            line < 0 ||
+            line >= sent.text.lines ||
+            !Number.isSafeInteger(index) ||
+            index < 0 ||
+            !Number.isFinite(x) ||
+            !Number.isFinite(y)
+          )
+            break;
+          const text = sent.text.toString();
+          const block = commandAt(mdx ? analyzeAndPreprocessMdx(text).markdownText : text, line, index);
+          if (!block) break;
+          const rect = element.getBoundingClientRect();
+          void getCurrentWindow()
+            .setFocus()
+            .then(() => {
+              if (current())
+                void executeActionFrom("toolbar", "run.markdownBlock", {
+                  ...block,
+                  path: filePath,
+                  x: rect.left + x,
+                  y: rect.top + y,
+                  confirm: true,
+                });
+            })
+            .catch(() => {});
+          break;
+        }
         case "saveDiagram":
           void savePreviewDiagram(report.png);
           break;
@@ -472,7 +576,7 @@ export function IsolatedMarkdownPreview({
     const offText = useLiveMarkdown.subscribe(follow);
     const offTheme = subscribeTheme(theme);
     const offSettings = useProject.subscribe((next, previous) => {
-      if (next.settings !== previous.settings) theme();
+      if (next.settings !== previous.settings || next.project?.trusted !== previous.project?.trusted) theme();
     });
     const offContext = useContextKeys.subscribe((next, previous) => {
       if (next.popupLayerOpen !== previous.popupLayerOpen) schedulePlace();
@@ -536,6 +640,7 @@ export function IsolatedMarkdownPreview({
       window.removeEventListener("resize", schedulePlace);
       window.removeEventListener("scroll", schedulePlace, true);
       setShownLine(path, null);
+      publishPreviewSelection(path, "");
       clearTimeout(startup);
       clearTimeout(timer);
       discardSnapshot();
@@ -544,7 +649,7 @@ export function IsolatedMarkdownPreview({
       if (previousHighlight !== "null") post({ type: "dropHighlight", rect: null });
       releasePreview(previewKey, surface);
     };
-  }, [started, path, filePath, mdx, mdxTrusted, onMdxModeChange, onInlineMedia, previewKey, onFailure]);
+  }, [started, tabId, path, filePath, mdx, mdxTrusted, onMdxModeChange, onInlineMedia, previewKey, onFailure]);
   return (
     <div
       ref={host}

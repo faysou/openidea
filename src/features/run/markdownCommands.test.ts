@@ -3,6 +3,7 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorView } from "@codemirror/view";
 import { iconAreaExtension } from "@/editor/core/cm/iconArea";
 import * as actions from "@/platform/actions";
+import { getContext } from "@/platform/context";
 import { useProject } from "@/platform/project";
 import * as ui from "@/ui";
 import {
@@ -14,6 +15,7 @@ import {
 } from "./markdownCommands";
 import { previewBlockCommands } from "@/platform/markdownCommands";
 import { entryGutter } from "./npmGutter";
+import { activate } from "./index";
 
 const markdownCommands = (text: string, accepts: (line: string) => boolean) =>
   commandsIn(text, markdownLanguage.parser.parse(text), accepts);
@@ -217,6 +219,41 @@ describe("Markdown command menu", () => {
       project: { root: "/p", name: "p", settings: {}, trusted: true, isGit: false },
       settings: { languages: { markdown: { commandDirectory } } } as never,
     });
+
+  it("requires a menu choice for a separate preview even with a preset directory", async () => {
+    open("project");
+    const dispose = activate();
+    const show = vi.spyOn(ui, "showContextMenu").mockImplementation(() => {});
+    const run = vi.spyOn(actions, "executeAction").mockResolvedValue(true);
+    try {
+      const action = actions.getAction("run.markdownBlock")!;
+      const arg = {
+        path: "/p/docs/README.md",
+        language: "bash",
+        source: "$ echo hello # note",
+        confirm: true,
+        x: 20,
+        y: 30,
+      };
+      await action.run({ arg, ctx: getContext() });
+      expect(show).toHaveBeenCalledExactlyOnceWith(
+        { clientX: 20, clientY: 30 },
+        [expect.objectContaining({ label: "Run in Terminal" })],
+        { title: "echo hello", verbatimTitle: true },
+      );
+      expect(run).not.toHaveBeenCalled();
+      const [item] = show.mock.calls[0]![1];
+      (item as { run: () => void }).run();
+      expect(run).toHaveBeenCalledExactlyOnceWith("terminal.runLines", { cwd: "/p", lines: ["echo hello"] });
+      useProject.setState({ project: { ...useProject.getState().project!, trusted: false } });
+      (item as { run: () => void }).run();
+      expect(run).toHaveBeenCalledOnce();
+    } finally {
+      dispose();
+      show.mockRestore();
+      run.mockRestore();
+    }
+  });
 
   it("asks for the folder when the project and the file's folder differ", async () => {
     open();
